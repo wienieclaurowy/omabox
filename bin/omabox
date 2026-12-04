@@ -654,11 +654,18 @@ class ForeignPeer(OSError):
     pass
 
 
+class XTokenChanged(OSError):
+    pass
+
+
 class OwnedLoopbackConnection(DeadlineConnection, http.client.HTTPConnection):
     """Goes on only when the other end belongs to this account (rootless podman's pasta) or root,
-    checked on every connection: another account may take the port once the container is gone."""
+    checked on every connection: another account may take the port once the container is gone. Never to a container
+    that runs on an X token since replaced or removed."""
 
     def connect(self):
+        if x_token_changed():
+            raise XTokenChanged("the X token was changed meanwhile")
         super().connect()
         uid = peer_uid(self.sock)
         if uid is None or not own_uid(uid):
@@ -4058,6 +4065,8 @@ def x_feed_url(url):
 # names RSSHub; requests go to the port the container got for this run (RSSHUB_LIVE_PORT).
 RSSHUB_KEY = ""
 RSSHUB_LIVE_PORT = 0
+# the token file the running container's X token came from, and that token
+RSSHUB_TOKEN = None
 
 
 def rsshub_live_base():
@@ -4085,6 +4094,8 @@ def rsshub_up(timeout=2):
     except urllib.error.URLError as error:
         if isinstance(error.reason, ForeignPeer):
             raise RuntimeError(str(error.reason)) from None
+        if isinstance(error.reason, XTokenChanged):
+            raise error.reason from None
         return False
     except Exception:
         return False
@@ -4397,16 +4408,40 @@ def save_x_token(text, path=None):
     os.replace(tmp, path)
 
 
+def saved_x_token(path=None):
+    try:
+        return Path(path or X_TOKEN_PATH).read_text().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def x_token_changed():
+    """Whether the running container holds an X token that is no longer the saved one."""
+    return RSSHUB_TOKEN is not None and saved_x_token(RSSHUB_TOKEN[0]) != RSSHUB_TOKEN[1]
+
+
+def end_rsshub(run=subprocess.run):
+    """Ends the container another run is using, without the lock that run holds. The marker stays: that run removes
+    it, and may be about to start a container it has to record."""
+    record = read_rsshub_marker()
+    if record and runs_here(run, record["engine"]):
+        for cid in labelled_containers(run, record) or []:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                run([record["engine"], "rm", LOCAL_ONLY, "-f", "--", cid], capture_output=True, timeout=60)
+
+
 def cmd_x_token(args):
+    before = saved_x_token()
     if args.set:
         save_x_token(sys.stdin.readline())
-        print("saved")
     elif args.remove:
         X_TOKEN_PATH.unlink(missing_ok=True)
-        print("removed")
     else:
-        saved = X_TOKEN_PATH.exists() and bool(X_TOKEN_PATH.read_text().strip())
-        print(json.dumps({"saved": saved}) if args.json else ("saved" if saved else "not saved"))
+        print(json.dumps({"saved": bool(before)}) if args.json else ("saved" if before else "not saved"))
+        return
+    if saved_x_token() != before:
+        end_rsshub()
+    print("saved" if args.set else "removed")
 
 
 @contextlib.contextmanager
@@ -4414,9 +4449,9 @@ def rsshub_container(run, wait, token_path, engine, runtime, check=check_rsshub)
     engine = engine or container_engine()
     if not engine:
         raise RuntimeError("X sources need podman")
-    global RSSHUB_KEY, RSSHUB_LIVE_PORT
+    global RSSHUB_KEY, RSSHUB_LIVE_PORT, RSSHUB_TOKEN
     token_path = Path(token_path or X_TOKEN_PATH)
-    token = token_path.read_text().strip() if token_path.exists() else ""
+    token = saved_x_token(token_path)
     if not token:
         raise XTokenMissing(f"X sources need your X token (the auth_token cookie) in {home_relative(token_path)}")
     if token_path.stat().st_mode & 0o077:
@@ -4464,12 +4499,12 @@ def rsshub_container(run, wait, token_path, engine, runtime, check=check_rsshub)
         if printed and RSSHUB_ID_RE.fullmatch(printed[-1]):
             record["id"] = printed[-1]
             write_rsshub_marker(record)
-        RSSHUB_KEY, RSSHUB_LIVE_PORT = key, port
+        RSSHUB_KEY, RSSHUB_LIVE_PORT, RSSHUB_TOKEN = key, port, (token_path, token)
         wait()
         check()
         yield
     finally:
-        RSSHUB_KEY, RSSHUB_LIVE_PORT = "", 0
+        RSSHUB_KEY, RSSHUB_LIVE_PORT, RSSHUB_TOKEN = "", 0, None
         remove_container(run, record, graceful=True)
 
 
@@ -5032,6 +5067,8 @@ def run_fetch(args, live):
     added, stored = {}, set()
 
     def store(result):
+        if result.error and x_token_changed():
+            return result  # not stored: its turn comes again in a container with the new token
         # each source is saved as it finishes: a tick ended at its deadline keeps them, and the next one skips
         # them as fetched. sources.toml is read again so a source added, removed or renamed meanwhile stays as is.
         with locked():
@@ -5050,13 +5087,15 @@ def run_fetch(args, live):
     for source in due:
         if not needs_rsshub(source["url"]):
             gather(snapshot, source, stamp)
-    via_rsshub = [source for source in due if needs_rsshub(source["url"]) and still_due(source)]
-    if via_rsshub:
+    while via_rsshub := [source for source in due if needs_rsshub(source["url"]) and source["name"] not in stored
+                         and still_due(source)]:
         try:
             with rsshub_session(lambda: any(map(still_due, via_rsshub))):
                 for result in gather_via_rsshub(snapshot, via_rsshub, stamp, gather=gather):
                     if result.name not in stored:
                         store(result)
+        except XTokenChanged:
+            continue
         except Exception as error:
             for source in via_rsshub:
                 if source["name"] not in stored:

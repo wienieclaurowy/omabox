@@ -5767,6 +5767,60 @@ class FetchLockTest(unittest.TestCase):
                 with omabox.rsshub_session(lambda needed=needed: needed, engine="podman"):
                     self.assertEqual(len(started), int(needed))
 
+    def test_x_sources_left_when_the_token_changes_are_fetched_with_the_new_one(self):
+        old, new = "a1" * 20, "b2" * 20
+        token_path, engine, seen = self.root / "x-token", FakeEngine(), []
+        omabox.save_x_token(old, token_path)
+        omabox.save_sources([{"name": name, "url": f"{omabox.RSSHUB_BASE}/twitter/user/{name}", "cadence": "daily"}
+                             for name in ("rowan", "maple")])
+
+        def during():
+            seen.append(omabox.RSSHUB_TOKEN[1])
+            omabox.save_x_token(new, token_path)
+
+        def gather(_snapshot, source, stamp, *_get):
+            try:
+                omabox.download_feed(source["url"])
+            except Exception as error:
+                return omabox.Gathered(source["name"], source["url"], stamp, error=omabox.fetch_error(error, source["url"]))
+            return omabox.Gathered(source["name"], source["url"], stamp,
+                                   store=lambda state: omabox.record_success(state, source["name"], stamp) or 0)
+
+        self.during = during
+        session = functools.partial(omabox.rsshub_session, run=engine, wait=lambda: None, check=lambda: None,
+                                    token_path=token_path, engine="podman")
+        port = urllib.parse.urlsplit(self.url).port
+        with mock.patch.object(omabox, "rsshub_session", session), mock.patch.object(omabox, "free_port", lambda: port), \
+                mock.patch.object(omabox, "wait_for_network", lambda hosts: True), \
+                mock.patch.object(omabox, "gather_source", gather):
+            self.fetch()
+        self.assertEqual(seen, [old, new])
+        state = omabox.load_state()
+        self.assertEqual((sorted(state["fetched"]), state["errors"]), (["maple", "rowan"], {}))
+        self.assertEqual(engine.containers, {})
+
+    def test_changing_the_x_token_ends_the_container_that_holds_the_old_one(self):
+        token_path, engine, ended = self.root / "x-token", FakeEngine(), []
+        omabox.save_x_token("a1" * 20, token_path)
+        with omabox.rsshub_session(run=engine, wait=lambda: None, check=lambda: None, token_path=token_path, engine="podman"):
+            self.assertEqual(len(engine.containers), 1)
+            omabox.end_rsshub(engine)
+            self.assertEqual(engine.containers, {})
+            self.assertTrue(omabox.rsshub_marker().exists())
+            token_path.unlink()
+            with self.assertRaises(omabox.XTokenChanged):
+                omabox.rsshub_up()
+        self.assertFalse(omabox.rsshub_marker().exists())
+
+        with mock.patch.object(omabox, "X_TOKEN_PATH", token_path), \
+                mock.patch.object(omabox, "end_rsshub", lambda: ended.append(omabox.saved_x_token())):
+            for token in ("a1" * 20, "a1" * 20, "b2" * 20):
+                with mock.patch.object(sys, "stdin", io.StringIO(token + "\n")), contextlib.redirect_stdout(io.StringIO()):
+                    omabox.main(["x-token", "--set"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                omabox.main(["x-token", "--remove"])
+        self.assertEqual(ended, ["a1" * 20, "b2" * 20, ""])
+
     def tick(self):
         loads, versions = [], []
         real_load, real_version = omabox.load_state, omabox.installed_version
