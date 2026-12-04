@@ -12,6 +12,7 @@ Needs qs, grim, hyprctl and python3-pillow.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -44,9 +45,8 @@ def patched_shell(work):
                                'readonly property string currentThemePath: Quickshell.env("SHOTS_THEME") || '),
                               ('"popups.background-alpha"', '"popups.shots-background-alpha"')],
         "Ui/KeyboardPanel.qml": [
-            ("WlrLayershell.keyboardFocus: open\n    ? (focusPrimed ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.Exclusive)\n"
-             "    : WlrKeyboardFocus.None\n", "WlrLayershell.keyboardFocus: WlrKeyboardFocus.None\n"),
-            ("model: root.open ? Quickshell.screens : []", "model: []"),
+            ("? (focusPrimed ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.Exclusive)", "? WlrKeyboardFocus.None"),
+            ("? Quickshell.screens : []", "? [] : []"),
             # SHOTS_HEIGHT lays the panel out for a shorter screen, such as 720 for a 1080p laptop at scale 1.5.
             ("readonly property real screenH: screen ? screen.height : 0",
              'readonly property real screenH: Number(Quickshell.env("SHOTS_HEIGHT")) || (screen ? screen.height : 0)'),
@@ -63,8 +63,9 @@ def patched_shell(work):
     # The mask covers the whole screen; an empty Region makes the panel click-through.
     path = shell / "Ui/KeyboardPanel.qml"
     text = path.read_text()
-    start = text.index("  mask: Region {\n    width: root.screenW\n    height: root.screenH\n  }")
-    text = text[:start] + "  mask: Region {}" + text[start + len("  mask: Region {\n    width: root.screenW\n    height: root.screenH\n  }"):]
+    text, masks = re.subn(r"^  mask: Region \{\n.*?^  \}", "  mask: Region {}", text, count=1, flags=re.M | re.S)
+    if not masks:
+        sys.exit("shots: Ui/KeyboardPanel.qml changed upstream, cannot patch: mask")
     path.write_text(text)
     return shell
 
