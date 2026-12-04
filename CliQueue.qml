@@ -7,11 +7,11 @@ import "Model.js" as Model
 Process {
   id: queue
   property int seconds: Model.CLI_SECONDS
-  // { args, done(code, text) }; the first one is running.
+  // { args, done(code, text), input }; the first one is running. input: a line the command reads, an X token.
   property var jobs: []
 
-  function run(args, done) {
-    jobs = jobs.concat([{ args: args, done: done }])
+  function run(args, done, input) {
+    jobs = jobs.concat([{ args: args, done: done, input: input ? input + "\n" : "" }])
     next()
   }
 
@@ -26,9 +26,9 @@ Process {
   }
 
   command: Model.bounded([Model.localPath(Qt.resolvedUrl("bin/omabox")), "--args-on-stdin"], Model.CLI_OUTPUT_BYTES, seconds)
-  // Turning stdin off closes it after the one line.
+  // Turning stdin off closes it after these lines.
   onStarted: {
-    write(JSON.stringify(jobs[0].args) + "\n")
+    write(JSON.stringify(jobs[0].args) + "\n" + jobs[0].input)
     stdinEnabled = false
   }
   stdout: StdioCollector {

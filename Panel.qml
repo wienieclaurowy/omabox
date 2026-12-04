@@ -71,7 +71,10 @@ Panel {
   property bool sourcesLoaded: false
   property bool notificationsLoaded: false
   property var discovered: null
-  property bool busy: false
+  // A new source is being added; the feed URL being looked up, "" once its form is left or the URL changed.
+  property bool adding: false
+  property string lookingUp: ""
+  readonly property bool busy: adding || lookingUp !== ""
   property string message: ""
   property bool messageError: false
   // file of the notification whose action the first o showed (Model.actionStep); the second o runs it
@@ -101,7 +104,8 @@ Panel {
   // X profile URL whose lookup stopped for a missing or rejected X token; looked up again once one is saved.
   property string pendingXUrl: ""
   property bool xTokenSaved: false
-  property string tokenToSend: ""
+  // The save the open X token card waits for; null once the card is left or a removal was asked for.
+  property var tokenSave: null
 
   readonly property bool hintsVisible: setting("hints", false) === true
   readonly property bool typing: mode === "add-url" || mode === "add-name" || mode === "rename" || mode === "mute" || mode === "search"
@@ -878,8 +882,8 @@ Panel {
   }
 
   // ---- omabox CLI: the one writer of sources.toml and items.json.
-  function runCli(args, done) {
-    (/-notifications?$/.test(args[0]) ? noteCli : cli).run(args, done)
+  function runCli(args, done, input) {
+    (args[0] === "x-token" ? tokenCli : /-notifications?$/.test(args[0]) ? noteCli : cli).run(args, done, input)
   }
 
   function loadDelivery() {
@@ -978,9 +982,14 @@ Panel {
     })
   }
 
+  onModeChanged: {
+    if (mode !== "add-url") root.lookingUp = ""
+    if (mode !== "x-token") root.tokenSave = null
+    if (sourcesDue && mode !== "rename") refreshSources()
+  }
+
   // A list read during a rename waits: new rows would empty its field.
   property bool sourcesDue: false
-  onModeChanged: if (sourcesDue && mode !== "rename") refreshSources()
 
   function refreshSources() {
     root.sourcesDue = false
@@ -1035,12 +1044,12 @@ Panel {
 
   function lookUp() {
     var url = urlField.text.trim()
-    if (url === "" || root.busy) return
-    root.busy = true
+    if (url === "" || url === root.lookingUp) return
+    root.lookingUp = url
     root.message = ""
     runCli(["discover", "--json", "--", url], function(code, text) {
-      root.busy = false
-      if (root.mode !== "add-url") return
+      if (root.lookingUp !== url) return
+      root.lookingUp = ""
       var found = null
       try { found = JSON.parse(text) } catch (e) {}
       if (found && found.needs === "x-token") {
@@ -1070,16 +1079,19 @@ Panel {
     }
   }
 
-  // ---- X token: it goes to the CLI on stdin, so it never shows in a process list.
+  // ---- X token: it goes to the CLI on stdin, so it never shows in a process list. A save or removal can fail after
+  // it changed the token (the old session runs on), so the CLI is always asked for what is saved.
+  function loadXToken() {
+    runCli(["x-token", "--json"], function(code, text) {
+      try { root.xTokenSaved = JSON.parse(text).saved === true } catch (e) {}
+    })
+  }
+
   function startXToken(url) {
     root.pendingXUrl = url || ""
     root.message = ""
     root.mode = "x-token"
-    runCli(["x-token", "--json"], function(code, text) {
-      var result = null
-      try { result = JSON.parse(text) } catch (e) {}
-      root.xTokenSaved = !!result && result.saved === true
-    })
+    loadXToken()
     Qt.callLater(function() {
       tokenField.text = ""
       tokenField.forceActiveFocus()
@@ -1088,28 +1100,31 @@ Panel {
 
   function saveXToken() {
     var token = tokenField.text.trim()
-    if (token === "" || tokenProc.running) return
-    root.tokenToSend = token
+    if (token === "") return
     tokenField.text = ""
-    tokenProc.running = true
+    var save = {}
+    root.tokenSave = save
+    runCli(["x-token", "--set"], function(code, text) {
+      loadXToken()
+      if (code !== 0) {
+        root.messageError = true
+        root.message = text || "exit " + code
+      } else if (root.tokenSave === save && tokenField.text === "") {
+        tokenSaved()
+      }
+    }, token)
   }
 
   function removeXToken() {
+    root.tokenSave = null
     runCli(["x-token", "--remove"], function(code, text) {
-      root.xTokenSaved = false
       root.messageError = code !== 0
-      root.message = code === 0 ? Tr.t("xToken.removed") : text
+      root.message = code === 0 ? Tr.t("xToken.removed") : text || "exit " + code
+      loadXToken()
     })
   }
 
-  function tokenSaved(code, text) {
-    if (code !== 0) {
-      root.messageError = true
-      root.message = text
-      Qt.callLater(function() { tokenField.forceActiveFocus() })
-      return
-    }
-    root.xTokenSaved = true
+  function tokenSaved() {
     var url = root.pendingXUrl
     root.pendingXUrl = ""
     if (url === "") {
@@ -1121,18 +1136,19 @@ Panel {
     root.mode = "add-url"
     Qt.callLater(function() {
       urlField.text = url
+      urlField.forceActiveFocus()
       root.lookUp()
     })
   }
 
   function saveNew() {
     var name = nameField.text.trim()
-    if (!root.discovered || name === "" || root.busy) return
-    root.busy = true
+    if (!root.discovered || name === "" || root.adding) return
+    root.adding = true
     root.mode = "list"
     focusCatcher()
     runCli(["add", "--name=" + name, "--", root.discovered.url], function(code, text) {
-      root.busy = false
+      root.adding = false
       afterSourceChange(code, text)
     })
   }
@@ -1549,21 +1565,10 @@ Panel {
     seconds: 120
   }
 
-  Process {
-    id: tokenProc
-    command: Model.bounded([root.omaboxBin, "x-token", "--set"], Model.SMALL_OUTPUT_BYTES, 60)
-    stdinEnabled: true
-    onStarted: {
-      write(root.tokenToSend + "\n")
-      root.tokenToSend = ""
-    }
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var result = Model.splitCliOutput(text, Tr)
-        root.tokenSaved(result.code, result.text)
-      }
-    }
+  // One queue for every X token call: a removal never waits so long that it deletes a newer token.
+  CliQueue {
+    id: tokenCli
+    seconds: 60
   }
 
   Process {
@@ -2216,7 +2221,8 @@ Panel {
               id: urlField
               objectName: "urlField"
               width: parent.width - addForm.labelWidth - Style.space(10)
-              enabled: root.mode === "add-url" && !root.busy
+              enabled: root.mode === "add-url"
+              onTextChanged: root.lookingUp = ""
               placeholderText: Tr.t("sources.urlPlaceholder")
               foreground: root.fg
               font.family: root.fontFamily
@@ -2788,7 +2794,6 @@ Panel {
                   id: tokenField
                   width: parent.width - tokenLabel.width - Style.space(10)
                   password: true
-                  enabled: !tokenProc.running
                   placeholderText: Tr.t("xToken.placeholder")
                   foreground: root.fg
                   font.family: root.fontFamily
