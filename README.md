@@ -62,7 +62,7 @@ Optional:
 - ImageMagick (`magick`, part of Omarchy) to show pictures: Omabox writes every picture again before the panel
   shows it, and shows none without it
 - `wl-copy` to copy links
-- `podman` or `docker` for X sources (see [X sources](#x-sources))
+- `podman` for X sources (see [X sources](#x-sources))
 
 ## Install
 
@@ -140,14 +140,14 @@ without it.
 ### What Omabox does to keep the token safe
 
 Omabox reads X through [RSSHub](https://docs.rsshub.app), an open-source feed generator, run on your own
-computer in a podman or docker container. To make that as safe as it can be:
+computer in a podman container. To make that as safe as it can be:
 
 - **Only one checked version runs.** Omabox pins the exact RSSHub build it was tested with. Its X code only
   reads: it has no code that posts, likes, reposts, follows, sends messages, changes settings or deletes
   anything, and it sends the token to x.com only. A new RSSHub version reaches you only in an Omabox release.
 - **It runs only during a delivery.** The container starts when an X source is fetched and stops right after,
   also when you log out or shut down mid-fetch; one left behind by a crash is removed within minutes, and podman
-  stops it on its own after 30 minutes. If it cannot be removed, for example because docker was uninstalled, X
+  stops it on its own after 30 minutes. If it cannot be removed, for example because an older version ran it with docker, X
   sources stay off and the error names the file to delete once the container is gone.
   Between deliveries no program holds your token.
 - **Nothing else can use it.** RSSHub listens on your own computer only, and every run gets a new random key
@@ -225,7 +225,7 @@ rm -f ~/.local/bin/omabox
 If you used X sources, also remove the RSSHub image, and sign the token out on x.com:
 
 ```sh
-podman rmi $(podman images -q docker.io/diygod/rsshub)   # or the same with docker
+podman rmi $(podman images -q docker.io/diygod/rsshub)   # docker, if an older version used it
 ```
 
 ## Development
