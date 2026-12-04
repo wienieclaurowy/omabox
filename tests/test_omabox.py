@@ -3179,7 +3179,7 @@ class RsshubTest(unittest.TestCase):
         with mock.patch.object(omabox.shutil, "which", lambda tool: f"/usr/bin/{tool}"):
             omabox.stop_stale_rsshub(engine)
         self.assertEqual(engine.containers, {})
-        self.assertIn(["podman", "rm", "-f", "--", cid], engine.calls)
+        self.assertIn(["podman", "rm", omabox.LOCAL_ONLY, "-f", "--", cid], engine.calls)
         self.assertFalse(os.path.lexists(omabox.rsshub_marker()))
 
     def test_only_containers_the_run_labelled_are_removed(self):
@@ -3296,6 +3296,30 @@ class RsshubTest(unittest.TestCase):
             self.assertEqual(calls, asked)
             self.assertFalse(os.path.lexists(omabox.rsshub_marker()))
 
+    def test_podman_turned_remote_after_the_check_gets_no_token_and_proves_nothing_gone(self):
+        token_path = self.runtime / "x-token"
+        token_path.write_text("secret-token\n")
+        calls = []
+
+        def run(argv, **_kwargs):
+            calls.append(argv[1])
+            if argv[1] == "info":
+                return subprocess.CompletedProcess(argv, 0, "false\n", "")
+            # what podman in remote mode answers
+            self.assertIn(omabox.LOCAL_ONLY, argv)
+            return subprocess.CompletedProcess(argv, 125, "", "Error: unknown flag: --syslog")
+
+        with self.assertRaisesRegex(RuntimeError, "run failed"):
+            with omabox.rsshub_session(True, run=run, wait=lambda: None, check=lambda: None, token_path=token_path,
+                                       engine="podman"):
+                pass
+        self.assertEqual(calls, ["info", "run", "info", "ps"])
+        self.assertTrue(omabox.rsshub_marker().exists())
+        self.leave_an_old_container(FakeEngine())
+        omabox.stop_stale_rsshub(run)
+        self.assertIn("container", calls)
+        self.assertTrue((self.runtime / omabox.RSSHUB_MARKER).exists())
+
     def test_a_container_docker_ran_keeps_its_marker_and_blocks_a_start(self):
         podman = FakeEngine()
 
@@ -3357,7 +3381,7 @@ class RsshubTest(unittest.TestCase):
             marker, old = self.leave_an_old_container(engine)
             omabox.stop_stale_rsshub(engine)
             self.assertEqual(set(engine.containers), {mine})
-            self.assertIn(["podman", "rm", "-f", "--", old], engine.calls)
+            self.assertIn(["podman", "rm", omabox.LOCAL_ONLY, "-f", "--", old], engine.calls)
             self.assertFalse(os.path.lexists(marker))
             # a fetch run clears it too, and with no runtime folder the old marker sat in the state folder
             engine = FakeEngine()

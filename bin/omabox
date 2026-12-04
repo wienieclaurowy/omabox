@@ -4167,6 +4167,11 @@ def read_rsshub_marker():
     return record
 
 
+# Local podman's default, unknown to podman in remote mode: the call itself fails before it reaches another computer.
+# Not --remote=false: `remote = true` in containers.conf wins over it.
+LOCAL_ONLY = "--syslog=false"
+
+
 def runs_here(run, engine):
     """Whether engine is podman running containers itself. Never docker: what answers on its socket can be a daemon on
     another computer, and nothing it says proves otherwise."""
@@ -4182,7 +4187,8 @@ def runs_here(run, engine):
 def labelled_containers(run, record):
     """Ids of the containers that carry the run's label, and its recorded id when there is one; None when the
     engine gave no answer."""
-    argv = [record["engine"], "ps", "-aq", "--no-trunc", "--filter", f"label={RSSHUB_LABEL}={record['label']}"]
+    argv = [record["engine"], "ps", LOCAL_ONLY, "-aq", "--no-trunc",
+            "--filter", f"label={RSSHUB_LABEL}={record['label']}"]
     if record.get("id"):
         argv += ["--filter", f"id={record['id']}"]
     try:
@@ -4202,7 +4208,8 @@ def remove_container(run, record, graceful=False):
     if ids is None:
         return False
     for cid in ids:
-        attempts = ([[engine, "stop", "-t", "5", "--", cid]] if graceful else []) + [[engine, "rm", "-f", "--", cid]]
+        attempts = ([[engine, "stop", LOCAL_ONLY, "-t", "5", "--", cid]] if graceful else []) + \
+            [[engine, "rm", LOCAL_ONLY, "-f", "--", cid]]
         for argv in attempts:
             try:
                 if run(argv, capture_output=True, timeout=60).returncode == 0:
@@ -4255,7 +4262,7 @@ def old_rsshub_container(run, engine, written):
                 '"created":{{json .Created}},"rm":{{json .HostConfig.AutoRemove}},'
                 '"readonly":{{json .HostConfig.ReadonlyRootfs}},"ports":{{json .HostConfig.PortBindings}}}')
     try:
-        found = run([engine, "container", "inspect", "--format", template, "--", RSSHUB_CONTAINER],
+        found = run([engine, "container", "inspect", LOCAL_ONLY, "--format", template, "--", RSSHUB_CONTAINER],
                     capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -4292,7 +4299,7 @@ def remove_old_rsshub(run, runtime):
             continue
         if cid:
             try:
-                removed = run([engine, "rm", "-f", "--", cid], capture_output=True, text=True, timeout=60)
+                removed = run([engine, "rm", LOCAL_ONLY, "-f", "--", cid], capture_output=True, text=True, timeout=60)
             except (OSError, subprocess.SubprocessError):
                 continue
             if removed.returncode != 0 and not re.search(r"no such container", removed.stderr or "", re.I):
@@ -4380,7 +4387,8 @@ def rsshub_container(run, wait, token_path, engine, runtime, check=check_rsshub)
             # removing a failed try drops the marker; each start needs it first, or a kill leaves a container unfound
             write_rsshub_marker(record)
             port = free_port()
-            started = run([engine, "run", "-d", "--rm", "--name", f"{RSSHUB_CONTAINER}-{secrets.token_hex(4)}",
+            started = run([engine, "run", LOCAL_ONLY, "-d", "--rm",
+                           "--name", f"{RSSHUB_CONTAINER}-{secrets.token_hex(4)}",
                            "--label", f"{RSSHUB_LABEL}={record['label']}", "--timeout", str(RSSHUB_MAX_SECONDS),
                            "-p", f"127.0.0.1:{port}:1200", "--read-only", "--tmpfs", "/tmp", "--cap-drop=ALL",
                            "--security-opt=no-new-privileges", "--pids-limit=256", "--memory=512m",
