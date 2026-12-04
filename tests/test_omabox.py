@@ -3562,7 +3562,7 @@ class NetworkWaitTest(unittest.TestCase):
         def sleep(delay):
             now[0] += delay
 
-        return omabox.wait_for_network(["github.com"], seconds, resolve=resolve, sleep=sleep, clock=lambda: now[0]), now[0], lookups
+        return omabox.wait_for_network(lambda: ["github.com"], seconds, resolve=resolve, sleep=sleep, clock=lambda: now[0]), now[0], lookups
 
     def test_returns_at_once_when_dns_works(self):
         ready, waited, lookups = self.run_wait(up_after=0)
@@ -3573,6 +3573,11 @@ class NetworkWaitTest(unittest.TestCase):
         ready, waited, _ = self.run_wait(up_after=5)
         self.assertTrue(ready)
         self.assertEqual(waited, 6.0)
+
+    def test_a_source_removed_while_waiting_is_no_longer_looked_up(self):
+        hosts, resolve = [["gone.example", "kept.example"], ["kept.example"], []], mock.Mock(side_effect=OSError)
+        self.assertTrue(omabox.wait_for_network(lambda: hosts.pop(0), resolve=resolve, sleep=lambda delay: None))
+        self.assertEqual([call.args[0] for call in resolve.mock_calls], ["gone.example", "kept.example", "kept.example"])
 
     def test_gives_up_after_deadline(self):
         ready, waited, _ = self.run_wait(up_after=1000, seconds=10)
@@ -4000,6 +4005,13 @@ class RedditPaceTest(unittest.TestCase):
             omabox.download_feed("https://www.reddit.com/r/b/.rss", None, opener)
         caught.exception.close()
         self.assertEqual(seen, [1044.0, 1105.0])
+
+    def test_a_source_removed_during_the_wait_gets_no_retry(self):
+        opener, seen = self.opener((429, {}), (200, {}))
+        with omabox.only_while(lambda: not seen), self.assertRaisesRegex(TimeoutError, "removed, paused or changed"):
+            omabox.download_feed("https://www.reddit.com/r/a/.rss", None, opener)
+        self.assertEqual(seen, [1000.0])
+        self.assertEqual(omabox.budgeted(5), 5)
 
     def test_other_sites_are_not_paced(self):
         opener, seen = self.opener((200, self.LIMIT), (200, self.LIMIT), (404, self.LIMIT))
@@ -5665,12 +5677,34 @@ class FetchLockTest(unittest.TestCase):
         omabox.save_sources([x_source])
         with mock.patch.object(omabox, "wait_for_network", lambda hosts: True), \
                 mock.patch.object(omabox, "rsshub_session", slow_start), \
-                mock.patch.object(omabox, "gather_source") as gather:
+                mock.patch.object(omabox.LOOPBACK_OPENER, "open") as request:
             self.fetch()
             found = {"url": x_source["url"], "title": "Rowan"}
             with mock.patch.object(omabox, "discover", lambda url: found), contextlib.redirect_stdout(io.StringIO()):
                 omabox.cmd_add(argparse.Namespace(url=x_source["url"], name="Rowan", cadence="daily"))
-        gather.assert_not_called()
+        request.assert_not_called()
+
+        omabox.save_sources([tides, {**tides, "name": "Ferries", "url": "https://ferries.example/feed.xml"}])
+        looked_up = []
+
+        def lookup(host, port):
+            looked_up.append(host)
+            omabox.save_sources([])
+            raise OSError
+
+        real_wait = omabox.wait_for_network
+        with mock.patch.object(omabox, "wait_for_network", lambda hosts: real_wait(hosts, resolve=lookup, sleep=lambda delay: None)):
+            self.fetch()
+        self.assertEqual(looked_up, ["127.0.0.1"])
+
+        requests = self.requests
+        for change in ([], [{**tides, "cadence": "paused"}]):
+            omabox.save_sources([tides])
+            with mock.patch.object(omabox, "reddit_host", lambda url: True), \
+                    mock.patch.object(omabox.time, "sleep", lambda seconds: omabox.save_sources(change)):
+                self.fetch()
+            self.assertEqual(self.requests, requests)
+            self.assertNotIn("Tides", omabox.load_state()["errors"])
 
     def tick(self):
         loads, versions = [], []

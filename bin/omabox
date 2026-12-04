@@ -347,8 +347,22 @@ def budget_end():
     return getattr(BUDGET, "at", None)
 
 
+@contextlib.contextmanager
+def only_while(wanted):
+    """Every request, retry and name lookup inside, on this thread, asks wanted() right before it starts: the waits
+    between them (Reddit's pace, a slow server) can outlast the source."""
+    BUDGET.wanted = wanted
+    try:
+        yield
+    finally:
+        BUDGET.wanted = None
+
+
 def budgeted(seconds):
     """seconds, or less when the thread's time budget ends sooner."""
+    wanted = getattr(BUDGET, "wanted", None)
+    if wanted and not wanted():
+        raise TimeoutError("the source was removed, paused or changed meanwhile")
     end = budget_end()
     if end is None:
         return seconds
@@ -4763,16 +4777,23 @@ def fetch_host(url):
 
 
 def wait_for_network(hosts, seconds=60, resolve=lookup_host, sleep=time.sleep, clock=time.monotonic):
-    """True once any host resolves, False after seconds. The user systemd manager has no network-online.target,
+    """True once any of hosts() resolves or it names none, False after seconds. hosts() is read again on every try and
+    one name at a time, so a source removed meanwhile is no longer looked up. The user systemd manager has no network-online.target,
     so Persistent=true catch-up runs at login start before DHCP finishes."""
     deadline = clock() + seconds
     while True:
-        for host in hosts:
+        tried = set()
+        for host in hosts():
+            if host in tried:
+                continue
+            tried.add(host)
             try:
                 resolve(host, 443)
                 return True
             except OSError:
                 pass
+        if not tried:
+            return True
         if clock() >= deadline:
             return False
         sleep(2)
@@ -4948,8 +4969,15 @@ def run_fetch(args, snapshot=None):
     due = due_sources(sources, snapshot, args)
     if args.retry and not due:
         return None
-    hosts = {fetch_host(source["url"]) for source in due} - {None}
-    if hosts and not wait_for_network(hosts):
+
+    def still_due(source):
+        current = listed(source["name"], source["url"])
+        return current if current and due_sources([current], snapshot, args) else None
+
+    def hosts():
+        return (host for source in due if (host := fetch_host(source["url"])) and still_due(source))
+
+    if not wait_for_network(hosts):
         print("network: no DNS answer after 60s, fetching anyway", file=sys.stderr)
     stamp = now_iso()
     versions = {}
@@ -4971,15 +4999,16 @@ def run_fetch(args, snapshot=None):
         stored.add(result.name)
         return result
 
-    def still_due(source):
-        # minutes can pass before a source's turn: the network, RSSHub's start and the sources before it
-        current = listed(source["name"], source["url"])
-        return current if current and due_sources([current], snapshot, args) else None
-
     def gather(snapshot, source, stamp):
+        # minutes can pass before a source's turn: the network, RSSHub's start and the sources before it
         current = still_due(source)
-        return store(gather_source(snapshot, current, stamp) if current
-                     else Gathered(source["name"], source["url"], stamp, store=lambda state: 0))
+        if current:
+            with only_while(lambda: still_due(source)):
+                result = gather_source(snapshot, current, stamp)
+        # one changed midway was refused its other requests, so its posts may lack pictures
+        if not current or not still_due(source):
+            result = Gathered(source["name"], source["url"], stamp, store=lambda state: 0)
+        return store(result)
 
     for source in due:
         if not needs_rsshub(source["url"]):
@@ -5104,13 +5133,15 @@ def cmd_add(args):
         save_sources(sources)
     print(f"added {shown(name)}: {shown(found['url'])}")
     if args.cadence != "paused":
-        with rsshub_session(needs_rsshub(source["url"])):
-            if not listed(name, source["url"]):
-                return
+        def wanted():
+            current = listed(name, source["url"])
+            return current and current["cadence"] != "paused"
+
+        with rsshub_session(needs_rsshub(source["url"])), only_while(wanted):
             result = gather_source(load_state(), source, now_iso(), get=discovered_or_download)
         with locked():
             state = load_state()
-            if listed(name, source["url"]):
+            if wanted():
                 result(state)
                 save_state(state)
 
