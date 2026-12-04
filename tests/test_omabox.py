@@ -5246,6 +5246,20 @@ class RepliesTest(unittest.TestCase):
             omabox.load_replies("x", fetch=self.fetch, session=slow_start)
         self.assertEqual(self.urls, [])
 
+    def test_replies_fetched_with_an_x_token_changed_since_are_not_stored(self):
+        token_path = omabox.STATE_PATH.parent / "x-token"
+        omabox.save_x_token("a1" * 20, token_path)
+
+        @contextlib.contextmanager
+        def session():
+            with mock.patch.object(omabox, "RSSHUB_TOKEN", (token_path, "a1" * 20)):
+                yield
+            token_path.unlink()
+
+        with self.assertRaisesRegex(ValueError, "the X token was changed"):
+            omabox.load_replies("x", fetch=self.fetch, session=session, image_fetch=self.picture)
+        self.assertNotIn("replies_html", omabox.load_state()["items"][0])
+
     def test_another_feeds_link_to_x_gets_no_replies_and_no_token(self):
         state = omabox.load_state()
         state["items"][1]["link"] = "https://x.com/rowanvale/status/100"
@@ -5794,7 +5808,8 @@ class FetchLockTest(unittest.TestCase):
                 mock.patch.object(omabox, "wait_for_network", lambda hosts: True), \
                 mock.patch.object(omabox, "gather_source", gather):
             self.fetch()
-        self.assertEqual(seen, [old, new])
+        # the source answered with the old token is fetched again too
+        self.assertEqual(seen, [old, new, new])
         state = omabox.load_state()
         self.assertEqual((sorted(state["fetched"]), state["errors"]), (["maple", "rowan"], {}))
         self.assertEqual(engine.containers, {})
@@ -5804,7 +5819,11 @@ class FetchLockTest(unittest.TestCase):
         omabox.save_x_token("a1" * 20, token_path)
         with omabox.rsshub_session(run=engine, wait=lambda: None, check=lambda: None, token_path=token_path, engine="podman"):
             self.assertEqual(len(engine.containers), 1)
-            omabox.end_rsshub(engine)
+            def stuck(argv, **kwargs):
+                return subprocess.CompletedProcess(argv, 1) if argv[1] == "rm" else engine(argv, **kwargs)
+
+            self.assertFalse(omabox.end_rsshub(stuck))
+            self.assertTrue(omabox.end_rsshub(engine))
             self.assertEqual(engine.containers, {})
             self.assertTrue(omabox.rsshub_marker().exists())
             token_path.unlink()
@@ -5813,13 +5832,36 @@ class FetchLockTest(unittest.TestCase):
         self.assertFalse(omabox.rsshub_marker().exists())
 
         with mock.patch.object(omabox, "X_TOKEN_PATH", token_path), \
-                mock.patch.object(omabox, "end_rsshub", lambda: ended.append(omabox.saved_x_token())):
+                mock.patch.object(omabox, "end_rsshub", lambda: ended.append(omabox.saved_x_token()) or True):
             for token in ("a1" * 20, "a1" * 20, "b2" * 20):
                 with mock.patch.object(sys, "stdin", io.StringIO(token + "\n")), contextlib.redirect_stdout(io.StringIO()):
                     omabox.main(["x-token", "--set"])
             with contextlib.redirect_stdout(io.StringIO()):
                 omabox.main(["x-token", "--remove"])
         self.assertEqual(ended, ["a1" * 20, "b2" * 20, ""])
+        with mock.patch.object(omabox, "X_TOKEN_PATH", token_path), \
+                mock.patch.object(omabox, "end_rsshub", lambda: False), \
+                mock.patch.object(sys, "stdin", io.StringIO("c3" * 20 + "\n")), \
+                self.assertRaisesRegex(SystemExit, "saved, but the running X session could not be stopped"):
+            omabox.main(["x-token", "--set"])
+
+    def test_a_connection_opened_before_the_x_token_changed_sends_nothing(self):
+        token_path = self.root / "x-token"
+        omabox.save_x_token("a1" * 20, token_path)
+
+        def peer(_sock):
+            omabox.save_x_token("b2" * 20, token_path)
+            return os.getuid()
+
+        with socket.create_server(("127.0.0.1", 0)) as server, mock.patch.object(omabox, "peer_uid", peer), \
+                mock.patch.object(omabox, "RSSHUB_TOKEN", (token_path, "a1" * 20)):
+            connection = omabox.OwnedLoopbackConnection("127.0.0.1", server.getsockname()[1])
+            with self.assertRaises(omabox.XTokenChanged):
+                connection.request("GET", "/")
+            connection.close()
+            accepted, _ = server.accept()
+            with accepted:
+                self.assertEqual(accepted.recv(100), b"")
 
     def tick(self):
         loads, versions = [], []

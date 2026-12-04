@@ -658,14 +658,18 @@ class XTokenChanged(OSError):
     pass
 
 
+def refuse_old_x_token():
+    if x_token_changed():
+        raise XTokenChanged("the X token was changed meanwhile")
+
+
 class OwnedLoopbackConnection(DeadlineConnection, http.client.HTTPConnection):
     """Goes on only when the other end belongs to this account (rootless podman's pasta) or root,
     checked on every connection: another account may take the port once the container is gone. Never to a container
     that runs on an X token since replaced or removed."""
 
     def connect(self):
-        if x_token_changed():
-            raise XTokenChanged("the X token was changed meanwhile")
+        refuse_old_x_token()
         super().connect()
         uid = peer_uid(self.sock)
         if uid is None or not own_uid(uid):
@@ -675,6 +679,12 @@ class OwnedLoopbackConnection(DeadlineConnection, http.client.HTTPConnection):
                 # the other end closed at once, as pasta does while the container starts: nothing is sent
                 raise ConnectionResetError(f"127.0.0.1:{self.port} closed the connection")
             raise ForeignPeer(f"127.0.0.1:{self.port} is held by another account (uid {uid}), not Omabox's RSSHub")
+
+    def send(self, data):
+        if self.sock is None:
+            self.connect()
+        refuse_old_x_token()
+        super().send(data)
 
 
 class OwnedLoopbackHandler(urllib.request.HTTPHandler):
@@ -4265,9 +4275,8 @@ def labelled_containers(run, record):
     return [cid for cid in (listed.stdout or "").split() if RSSHUB_ID_RE.fullmatch(cid)]
 
 
-def remove_container(run, record, graceful=False):
-    """Removes the run's containers, after a stop when graceful; True once none is left. The marker that says one
-    may be up goes with them."""
+def end_containers(run, record, graceful=False):
+    """Removes the run's containers, after a stop when graceful; True once the engine lists none."""
     engine = record["engine"]
     ids = labelled_containers(run, record) if runs_here(run, engine) else None
     if ids is None:
@@ -4281,10 +4290,15 @@ def remove_container(run, record, graceful=False):
                     break
             except (OSError, subprocess.SubprocessError):
                 pass
-    if ids and labelled_containers(run, record) != []:
-        return False
-    rsshub_marker().unlink(missing_ok=True)
-    return True
+    return not ids or labelled_containers(run, record) == []
+
+
+def remove_container(run, record, graceful=False):
+    """end_containers, and the marker that says one may be up goes with them."""
+    ended = end_containers(run, record, graceful)
+    if ended:
+        rsshub_marker().unlink(missing_ok=True)
+    return ended
 
 
 def remove_stale_rsshub(run):
@@ -4415,33 +4429,38 @@ def saved_x_token(path=None):
         return ""
 
 
-def x_token_changed():
-    """Whether the running container holds an X token that is no longer the saved one."""
-    return RSSHUB_TOKEN is not None and saved_x_token(RSSHUB_TOKEN[0]) != RSSHUB_TOKEN[1]
+def x_token_changed(used=None):
+    """Whether the X token of the running container, or of an ended one whose RSSHUB_TOKEN was kept as used, is no
+    longer the saved one."""
+    used = used or RSSHUB_TOKEN
+    return used is not None and saved_x_token(used[0]) != used[1]
 
 
 def end_rsshub(run=subprocess.run):
-    """Ends the container another run is using, without the lock that run holds. The marker stays: that run removes
-    it, and may be about to start a container it has to record."""
+    """Ends the container another run is using, without the lock that run holds; False when it may still be up. The
+    marker stays: that run removes it, and may be about to start a container it has to record."""
     record = read_rsshub_marker()
-    if record and runs_here(run, record["engine"]):
-        for cid in labelled_containers(run, record) or []:
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                run([record["engine"], "rm", LOCAL_ONLY, "-f", "--", cid], capture_output=True, timeout=60)
+    return record is None or bool(record) and end_containers(run, record)
 
 
 def cmd_x_token(args):
-    before = saved_x_token()
-    if args.set:
-        save_x_token(sys.stdin.readline())
-    elif args.remove:
-        X_TOKEN_PATH.unlink(missing_ok=True)
-    else:
-        print(json.dumps({"saved": bool(before)}) if args.json else ("saved" if before else "not saved"))
+    if not args.set and not args.remove:
+        saved = bool(saved_x_token())
+        print(json.dumps({"saved": saved}) if args.json else ("saved" if saved else "not saved"))
         return
-    if saved_x_token() != before:
-        end_rsshub()
-    print("saved" if args.set else "removed")
+    token = sys.stdin.readline() if args.set else ""
+    # the lock results are stored under: none that the old token fetched is stored after this
+    with locked():
+        before = saved_x_token()
+        if args.set:
+            save_x_token(token)
+        else:
+            X_TOKEN_PATH.unlink(missing_ok=True)
+    done = "saved" if args.set else "removed"
+    if saved_x_token() != before and not end_rsshub():
+        sys.exit(f"{done}, but the running X session could not be stopped: it ends by itself within "
+                 f"{RSSHUB_MAX_SECONDS // 60} minutes")
+    print(done)
 
 
 @contextlib.contextmanager
@@ -5067,11 +5086,11 @@ def run_fetch(args, live):
     added, stored = {}, set()
 
     def store(result):
-        if result.error and x_token_changed():
-            return result  # not stored: its turn comes again in a container with the new token
         # each source is saved as it finishes: a tick ended at its deadline keeps them, and the next one skips
         # them as fetched. sources.toml is read again so a source added, removed or renamed meanwhile stays as is.
         with locked():
+            if x_token_changed():
+                return result  # not stored: its turn comes again in a container with the new token
             state = load_state()
             if listed(result.name, result.url):
                 added[result.name] = result(state)
@@ -5215,11 +5234,11 @@ def cmd_add(args):
 
         with rsshub_session(needs_rsshub(source["url"])):
             result = gather_current(load_state(), now_iso(), wanted, discovered_or_download)
-        with locked():
-            state = load_state()
-            if result and wanted():
-                result(state)
-                save_state(state)
+            with locked():
+                state = load_state()
+                if result and wanted() and not x_token_changed():
+                    result(state)
+                    save_state(state)
 
 
 def cmd_remove(args):
@@ -6116,6 +6135,7 @@ def load_replies(item_id, refresh=False, fetch=download, session=rsshub_session,
         with session():
             if not listed(source["name"], source["url"]):
                 raise RuntimeError("the source was removed")
+            token = RSSHUB_TOKEN
             _, data = fetch(url)
         threads = rank_threads(thread_replies(parse_replies(data, ref[1]), ref[0]), ref[0])
         face = post_avatar(data, ref[1]) if item.get("repost") else ""
@@ -6132,7 +6152,10 @@ def load_replies(item_id, refresh=False, fetch=download, session=rsshub_session,
               "replies_count": len(shown), "replies_fetched": stamp}
     if item.get("repost"):
         fields["repost_avatar"] = avatars.get(face, "")
-    store_part(item_id, fields)
+    with locked():
+        if x_token_changed(token):
+            raise ValueError("the X token was changed meanwhile")
+        store_part(item_id, fields)
     return fields, False
 
 
