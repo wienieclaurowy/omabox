@@ -6595,15 +6595,15 @@ def session_alive(group):
     return False
 
 
-def started_window(process, started, windows, before):
-    """Address of the window the process started at `started` opened, or None so far. Any app can open one meanwhile:
-    a window outside its session counts only once it handed over to a running copy (exit 0) or after 3 seconds."""
+def started_window(process, grace_end, windows, before):
+    """Address of the window the started process opened, or None so far. Any app can open one meanwhile: a window
+    outside its session counts only once it handed over to a running copy (exit 0) or past grace_end."""
     new = {address: pid for address, pid in (windows() or {}).items() if address not in before}
     for address, pid in new.items():
         with contextlib.suppress(OSError):
             if os.getsid(pid) == process.pid:
                 return address
-    return next(iter(new), None) if exit_status(process) == 0 or time.monotonic() > started + 3 else None
+    return next(iter(new), None) if exit_status(process) == 0 or time.monotonic() > grace_end else None
 
 
 def cmd_view(args, windows=None, run=subprocess.Popen):
@@ -6634,7 +6634,7 @@ def cmd_view(args, windows=None, run=subprocess.Popen):
             if time.monotonic() > started + 10 or (exit_status(viewer) not in (None, 0)):
                 sys.exit(f"{argv[0]} opened no window")
             time.sleep(0.2)
-            window = started_window(viewer, started, windows, before)
+            window = started_window(viewer, started + 3, windows, before)
         while window in (windows() or {}):
             # remove_old_views goes by age
             with contextlib.suppress(OSError):
@@ -6928,7 +6928,8 @@ def cmd_play(args, run=subprocess.Popen, windows=window_addresses, poll_every=0.
         started = time.monotonic()
         window = None
         while before is not None:
-            window = started_window(player, started, windows, before)
+            # mpv keeps to its session and can need longer than 3 seconds for a first frame
+            window = started_window(player, float("inf") if ipc else started + 3, windows, before)
             if window:
                 break
             # exit 0 before a window is a single-instance player handing the videos to its running copy
