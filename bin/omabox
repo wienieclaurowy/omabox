@@ -4147,7 +4147,8 @@ def write_rsshub_marker(record):
 
 
 def read_rsshub_marker():
-    """The engine, label and container id a run recorded; None without a marker, {} for one that holds no record."""
+    """The engine, its host, label and container id a run recorded; None without a marker, {} for one that holds no
+    record."""
     try:
         descriptor = os.open(rsshub_marker(), os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -4167,7 +4168,32 @@ def read_rsshub_marker():
         return {}
     if cid is not None and not (isinstance(cid, str) and RSSHUB_ID_RE.fullmatch(cid)):
         return {}
+    if not isinstance(record.get("host", ""), str):
+        return {}
     return record
+
+
+def engine_host(run, engine):
+    """Where the engine runs containers: docker's local socket, "local" for podman. None for a remote engine, one that
+    gives no answer, and podman installed under docker's name."""
+    podman = Path(engine).name == "podman"
+    asked = ["info", "--format", "{{.Host.ServiceIsRemote}}"] if podman else \
+        ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]
+    try:
+        answer = run([engine, *asked], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    host = (answer.stdout or "").strip() if answer.returncode == 0 else ""
+    if podman:
+        return "local" if host == "false" else None
+    return host if host.startswith("unix:///") else None
+
+
+def on_host(run, host):
+    """run with docker held to that socket: DOCKER_HOST wins over any context selected since."""
+    if not host.startswith("unix:///"):
+        return run
+    return lambda argv, **options: run(argv, env={**os.environ, "DOCKER_HOST": host}, **options)
 
 
 def labelled_containers(run, record):
@@ -4188,10 +4214,15 @@ def labelled_containers(run, record):
 def remove_container(run, record, graceful=False):
     """Removes the run's containers, after a stop when graceful; True once none is left. The marker that says one
     may be up goes with them."""
-    ids = labelled_containers(run, record)
-    if ids is None:
+    engine, host = record["engine"], record.get("host", "")
+    run = on_host(run, host)
+    current = engine_host(run, engine)
+    if current is None or host not in ("", current):
         return False
-    engine = record["engine"]
+    ids = labelled_containers(run, record)
+    # a docker record without a host, from an older release: finding nothing here says nothing about another daemon
+    if ids is None or (not ids and not host and current != "local"):
+        return False
     for cid in ids:
         # podman's rm -f succeeds for a gone id, docker's may not: what is left is asked again below
         attempts = ([[engine, "stop", "-t", "5", "--", cid]] if graceful else []) + [[engine, "rm", "-f", "--", cid]]
@@ -4277,6 +4308,8 @@ def remove_old_rsshub(run, runtime):
         if old is None:
             continue
         engine, written = old
+        if engine_host(run, engine) is None:
+            continue
         cid = old_rsshub_container(run, engine, written)
         if cid is None:
             continue
@@ -4404,6 +4437,10 @@ def rsshub_container(run, wait, token_path, engine, runtime, check=check_rsshub)
         raise XTokenMissing(f"X sources need your X token (the auth_token cookie) in {home_relative(token_path)}")
     if token_path.stat().st_mode & 0o077:
         token_path.chmod(0o600)
+    host = engine_host(run, engine)
+    if host is None:
+        raise RuntimeError(f"X sources need {Path(engine).name} running on this computer: it is remote or gives no answer")
+    run_here = on_host(run, host)
     key = secrets.token_urlsafe(24)
     # DEBUG_INFO=false also hides the index page's list of fetched paths; debug logging would print the token.
     env = {"TWITTER_AUTH_TOKEN": token, "ACCESS_KEY": key, "CACHE_TYPE": "memory", "NODE_ENV": "production",
@@ -4417,20 +4454,20 @@ def rsshub_container(run, wait, token_path, engine, runtime, check=check_rsshub)
         # Locked down: no writes, no capabilities, no root, no logs (they name every route), capped memory and processes.
         # jsdelivr is blocked so the X query ids come from the pinned image, not a third-party file fetched at start.
         lifetime = ["--timeout", str(RSSHUB_MAX_SECONDS)] if Path(engine).name == "podman" else []
-        user = container_user(run, engine)
-        record = {"engine": engine, "label": secrets.token_hex(16)}
+        user = container_user(run_here, engine)
+        record = {"engine": engine, "host": host, "label": secrets.token_hex(16)}
         # a port taken between free_port() and the start makes the engine fail to publish it; another port is tried
         for _ in range(3):
             # removing a failed try drops the marker; each start needs it first, or a kill leaves a container unfound
             write_rsshub_marker(record)
             port = free_port()
-            started = run([engine, "run", "-d", "--rm", "--name", f"{RSSHUB_CONTAINER}-{secrets.token_hex(4)}",
-                           "--label", f"{RSSHUB_LABEL}={record['label']}", *lifetime,
-                           "-p", f"127.0.0.1:{port}:1200", "--read-only", "--tmpfs", "/tmp", "--cap-drop=ALL",
-                           "--security-opt=no-new-privileges", "--pids-limit=256", "--memory=512m",
-                           "--log-driver=none", "--user", user, "--add-host", "cdn.jsdelivr.net:127.0.0.1",
-                           "--env-file", str(env_file), RSSHUB_IMAGE],
-                          capture_output=True, text=True, timeout=300)
+            started = run_here([engine, "run", "-d", "--rm", "--name", f"{RSSHUB_CONTAINER}-{secrets.token_hex(4)}",
+                                "--label", f"{RSSHUB_LABEL}={record['label']}", *lifetime,
+                                "-p", f"127.0.0.1:{port}:1200", "--read-only", "--tmpfs", "/tmp", "--cap-drop=ALL",
+                                "--security-opt=no-new-privileges", "--pids-limit=256", "--memory=512m",
+                                "--log-driver=none", "--user", user, "--add-host", "cdn.jsdelivr.net:127.0.0.1",
+                                "--env-file", str(env_file), RSSHUB_IMAGE],
+                               capture_output=True, text=True, timeout=300)
             if started.returncode == 0 or not re.search(r"address already in use|port is already allocated",
                                                         started.stderr or "", re.I):
                 break

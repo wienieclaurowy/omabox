@@ -2811,6 +2811,11 @@ class FakeEngine:
             labels = [argv[i + 1].split("=", 1) for i, arg in enumerate(argv) if arg == "--label"]
             cid = self.add(labels, argv[argv.index("--name") + 1])
             return subprocess.CompletedProcess(argv, 0, cid + "\n", "")
+        if verb == "info":
+            return subprocess.CompletedProcess(argv, 0, "false\n" if argv[0] == "podman" else "[]\n", "")
+        if verb == "context":
+            host = (kwargs.get("env") or {}).get("DOCKER_HOST", "unix:///var/run/docker.sock")
+            return subprocess.CompletedProcess(argv, 0, host + "\n", "")
         if verb == "ps":
             filters = [argv[i + 1].split("=", 1) for i, arg in enumerate(argv) if arg == "--filter"]
             found = [cid for cid, box in self.containers.items()
@@ -3030,7 +3035,7 @@ class RsshubTest(unittest.TestCase):
                 busy = len(tries) == 1
                 return subprocess.CompletedProcess(argv, 126 if busy else 0, "",
                                                    "Listen failed: Address already in use" if busy else "")
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            return subprocess.CompletedProcess(argv, 0, "false\n" if argv[1] == "info" else "", "")
 
         token_path = Path(tempfile.mkdtemp()) / "x-token"
         token_path.write_text("secret-token\n")
@@ -3083,7 +3088,7 @@ class RsshubTest(unittest.TestCase):
         token_path = Path(tempfile.mkdtemp()) / "x-token"
         token_path.write_text("secret-token\n")
         token_path.chmod(0o644)
-        with omabox.rsshub_session(True, run=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""),
+        with omabox.rsshub_session(True, run=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "false", ""),
                                    wait=lambda: None, check=lambda: None, token_path=token_path, engine="podman"):
             pass
         self.assertEqual(token_path.stat().st_mode & 0o777, 0o600)
@@ -3314,6 +3319,58 @@ class RsshubTest(unittest.TestCase):
             self.run_session(engine=engine)
         self.assertEqual(engine.containers, {})
         self.assertFalse(os.path.lexists(omabox.rsshub_marker()))
+
+    def test_a_remote_engine_never_gets_the_token(self):
+        token_path = Path(tempfile.mkdtemp()) / "x-token"
+        token_path.write_text("secret-token\n")
+        answers = {"podman": ("true\n", ""), "docker": ("tcp://192.0.2.1:2375\n", "ssh://me@example.com\n", "")}
+        for engine, hosts in answers.items():
+            for host in hosts:
+                calls = []
+
+                def run(argv, host=host, calls=calls, **_kwargs):
+                    calls.append(argv[1])
+                    return subprocess.CompletedProcess(argv, 0, host, "")
+
+                with self.subTest(engine=engine, host=host), self.assertRaisesRegex(RuntimeError, "this computer"):
+                    with omabox.rsshub_session(True, run=run, wait=lambda: None, check=lambda: None,
+                                               token_path=token_path, engine=engine):
+                        pass
+                self.assertNotIn("run", calls)
+                self.assertFalse(os.path.lexists(omabox.rsshub_marker()))
+
+    def test_cleanup_asks_the_docker_daemon_that_ran_the_container(self):
+        first, second = "unix:///run/first.sock", "unix:///run/second.sock"
+        daemons, current = {first: FakeEngine("docker"), second: FakeEngine("docker")}, [first]
+
+        def run(argv, env=None, **kwargs):
+            host = (env or {}).get("DOCKER_HOST", current[0])
+            return daemons[host](argv, env={"DOCKER_HOST": host})
+
+        token_path = Path(tempfile.mkdtemp()) / "x-token"
+        token_path.write_text("secret-token\n")
+        with omabox.rsshub_session(True, run=run, wait=lambda: None, check=lambda: None, token_path=token_path,
+                                   engine="docker"):
+            record, left = omabox.rsshub_marker().read_bytes(), dict(daemons[first].containers)
+            current[0] = second
+        self.assertEqual((len(left), daemons[first].containers), (1, {}))
+        # the same for a container a killed run left
+        daemons[first].containers.update(left)
+        omabox.rsshub_marker().write_bytes(record)
+        omabox.stop_stale_rsshub(run)
+        self.assertEqual(daemons[first].containers, {})
+        self.assertFalse(os.path.lexists(omabox.rsshub_marker()))
+        # podman under docker's name answers for no docker daemon
+        omabox.rsshub_marker().write_bytes(record)
+        omabox.stop_stale_rsshub(lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, "", ""))
+        self.assertTrue(omabox.rsshub_marker().exists())
+        # a record without its daemon: only a container found there and removed proves anything
+        daemons[second].add({omabox.RSSHUB_LABEL: "8" * 32})
+        for label, stays in (("9" * 32, True), ("8" * 32, False)):
+            omabox.write_rsshub_marker({"engine": "docker", "label": label})
+            omabox.stop_stale_rsshub(run)
+            self.assertEqual(os.path.lexists(omabox.rsshub_marker()), stays)
+        self.assertEqual(daemons[second].containers, {})
 
     def test_no_start_while_the_engine_of_an_earlier_container_is_missing(self):
         podman = FakeEngine()
@@ -4447,7 +4504,7 @@ class ViewerTest(unittest.TestCase):
             def terminate(self):
                 launched.append("terminated")
 
-        def run(argv, env=None, **kwargs):
+        def run(argv, env=None, **_kwargs):
             launched.append(argv)
             self.env = env
             return Player()
