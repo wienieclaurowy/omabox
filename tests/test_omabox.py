@@ -2722,6 +2722,17 @@ class NotificationArchiveTest(unittest.TestCase):
         self.assertEqual(omabox.note_rows(), [])
         self.assertEqual([p.name for p in archive.iterdir()], [omabox.NOTE_CLEARED])
 
+    def test_clearing_the_shown_list_keeps_what_arrived_since(self):
+        popup, _ = self.store_dirs()
+        ts = int(time.time()) + 0.25
+        shown, closed, toast = (f"{int((ts + n) * 1000)}-{n}.json" for n in (1, 2, 3))
+        (popup / "history.json").write_text(json.dumps([self.store_row(ts + 2, 2, "closed"), self.store_row(ts + 1, 1, "shown")]))
+        (popup / "live.json").write_text(json.dumps([self.store_row(ts + 3, 3, "toast")]))
+        omabox.archive_notifications()
+        omabox.main(["clear-notifications", "--", shown])
+        omabox.archive_notifications()
+        self.assertEqual([row.split("\t")[0] for row in omabox.note_rows()], [toast, closed])
+
     def test_archiving_forgetting_and_clearing_wait_for_each_other(self):
         _, archive = self.store_dirs()
         args = mock.Mock(names=["1700000000000-1.json"], verbose=False)

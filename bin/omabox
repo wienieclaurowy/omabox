@@ -6988,11 +6988,9 @@ def cmd_forget_notification(args):
         write_cleared(cleared_notes() | {name for name in args.names if name.isascii()}, NOTE_ARCHIVE_DIR)
 
 
-def remember_cleared(shown):
-    """Records the names the panel showed and those Omarchy's popups and history hold now, so the next archive pass
-    does not copy them back. Omarchy takes a closing toast out of live.json before history.json has it, so for a
-    moment neither holds it: the shown names and the earlier list stand in."""
-    names = cleared_notes() | set(shown)
+def remember_cleared():
+    """Records the names Omarchy's popups and history hold now, so the next archive pass does not copy them back."""
+    names = cleared_notes()
     # popups first: one that closes meanwhile is then found in the history
     names.update(store_notes(reversed(store_files())))
     for folder in (NOTE_POPUP_DIR, NOTE_HISTORY_DIR):
@@ -7002,8 +7000,12 @@ def remember_cleared(shown):
 
 
 def cmd_clear_notifications(args):
+    if args.names:
+        # one that arrived after the panel read its list was never shown: it stays
+        cmd_forget_notification(args)
+        return
     with locked(NOTE_ARCHIVE_DIR):
-        remember_cleared(args.names)
+        remember_cleared()
         for folder in (NOTE_ARCHIVE_DIR, NOTE_POPUP_DIR):
             if folder.is_dir():
                 for path in folder.iterdir():
@@ -7251,7 +7253,7 @@ def main(argv=None):
     forget.add_argument("names", nargs="+")
     forget.set_defaults(func=cmd_forget_notification)
     clear = sub.add_parser("clear-notifications", help="empty the notification archive")
-    clear.add_argument("names", nargs="*", help="file names the panel shows, kept cleared wherever Omarchy has them now")
+    clear.add_argument("names", nargs="*", help="only these: the file names the panel shows")
     clear.set_defaults(func=cmd_clear_notifications)
     doctor = sub.add_parser("doctor", help="check delivery, sources, cache and tools")
     doctor.set_defaults(func=cmd_doctor)
