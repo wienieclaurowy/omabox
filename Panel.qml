@@ -268,6 +268,7 @@ Panel {
     var requested = hostWidget ? hostWidget.takeRequestedView() : ""
     root.now = new Date()
     root.viewingMedia = false
+    if (mediaHost) mediaHost.mediaPanel = null
     root.readingId = ""
     root.mode = "list"
     root.message = ""
@@ -543,12 +544,28 @@ Panel {
   // The text goes through stdin, never argv: argv is readable by every local user and notifications hold sign-in codes.
   // Anything but a plain copy is marked sensitive, so clipboard history skips it.
   function copyText(text, done, plain) {
+    copyProc.next = copyProc.running ? [text, done, plain] : null
     if (copyProc.running) return
     copyProc.done = done
     copyProc.text = text
     copyProc.plain = plain === true
     copyProc.stdinEnabled = true
     copyProc.running = true
+  }
+
+  // Only the panel that closed itself comes back, and only if no panel was opened since, on any monitor.
+  readonly property var mediaHost: hostWidget ? hostWidget.stateOwner || hostWidget : null
+
+  function stepAside() {
+    if (!viewingMedia || !opened || mode !== "list") return
+    root.close()
+    mediaHost.mediaPanel = root
+  }
+
+  function comeBack() {
+    if (mediaHost.mediaPanel !== root) return
+    mediaHost.mediaPanel = null
+    root.controller.show()
   }
 
   // Pictures open in the image viewer, videos in the video player, from media ({ kind, index }, Model.mediaAt; default: the
@@ -891,7 +908,8 @@ Panel {
       var result = null
       // The JSON is the last line; a state recovery prints its notice to stderr first, merged in here.
       try { result = JSON.parse(String(text).trim().split("\n").pop()) } catch (e) {}
-      if (code !== 0 || !result || !result.time) return
+      // A save behind this read loads again.
+      if (code !== 0 || !result || !result.time || cli.waiting(["delivery", "rows"])) return
       if (!deliveryApply.running) root.deliveryTime = result.time
       root.weeklyDay = result.weekly_day || "mon"
       if (result.rows && !rowsApply.running) {
@@ -920,15 +938,15 @@ Panel {
   }
 
   function setWeeklyDay(day) {
-    if (day === root.weeklyDay) return
+    if (root.deliveryTime === "" || day === root.weeklyDay) return
     root.weeklyDay = day
     runCli(["delivery", "--weekly-day", day, "--json"], function(code, text) {
       if (code === 0) note(Model.fill(Tr.t("sources.weeklyDaySaved"), [Model.weekdayName(day, Tr)]))
       else {
         root.messageError = true
         root.message = Model.fill(Tr.t("sources.weeklyDayNotSaved"), [text])
-        loadDelivery()
       }
+      loadDelivery()
     })
   }
 
@@ -942,6 +960,7 @@ Panel {
   // 1 to 10 rows, or fewer when the screen holds fewer; the rows Fit shows turn back into Fit. Saved once the stepping
   // stops.
   function stepRows(kind, delta) {
+    if (root.deliveryTime === "") return
     var list = kind === "feed" ? feedList : notificationList
     var current = kind === "feed" ? root.feedRows : root.notificationRows
     var top = list.maxRows > 0 ? list.maxRows : 10
@@ -959,9 +978,10 @@ Panel {
   function saveRows() {
     runCli(["rows", "--feed", String(root.feedRows), "--notifications", String(root.notificationRows), "--json"],
       function(code, text) {
-        if (code === 0) return
-        root.messageError = true
-        root.message = Model.fill(Tr.t("sources.rowsNotSaved"), [text])
+        if (code !== 0) {
+          root.messageError = true
+          root.message = Model.fill(Tr.t("sources.rowsNotSaved"), [text])
+        }
         loadDelivery()
       })
   }
@@ -973,12 +993,12 @@ Panel {
       if (code !== 0 || !result) {
         root.messageError = true
         root.message = Model.fill(Tr.t("sources.deliveryNotSaved"), [text])
-        loadDelivery()
       } else {
         var next = new Date(result.next_at || "")
         note(Model.fill(Tr.t("sources.nextDelivery"),
           [isNaN(next.getTime()) ? result.next || result.time : next.toLocaleString(Tr.locale, Tr.t("time.weekdayTime"))]))
       }
+      loadDelivery()
     })
   }
 
@@ -1490,10 +1510,10 @@ Panel {
       write(stdinArgs)
       stdinArgs = ""
       stdinEnabled = false
-      root.close()
+      root.stepAside()
     }
     onExited: function(exitCode) {
-      root.controller.show()
+      root.comeBack()
       if (exitCode !== 0) root.note(Tr.t("reader.noViewer"))
     }
   }
@@ -1518,18 +1538,20 @@ Panel {
         if (data !== "opened") return
         videoPlayer.shown = true
         root.openingVideo = ""
-        root.close()
+        root.stepAside()
       }
     }
     onExited: function(exitCode) {
       root.openingVideo = ""
-      if (videoPlayer.shown) root.controller.show()
+      if (videoPlayer.shown) root.comeBack()
       else root.note(videoPlayer.noPlayer ? Tr.t("reader.noPlayer") : Tr.t("reader.videoFailed"))
     }
   }
 
   Process {
     id: copyProc
+    // The latest copy asked for while one runs.
+    property var next: null
     property string done: ""
     property string text: ""
     property bool plain: false
@@ -1555,6 +1577,7 @@ Panel {
           : code === 3 ? Tr.t("common.wlCopyNotPrivate") : Tr.t("common.wlCopyFailed")
       }
     }
+    onExited: Qt.callLater(function() { if (copyProc.next) root.copyText.apply(root, copyProc.next) })
   }
 
   CliQueue { id: cli }

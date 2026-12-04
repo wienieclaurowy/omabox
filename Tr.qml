@@ -114,10 +114,10 @@ QtObject {
 
     // command is set here, not bound: onPathChanged runs before a binding on path would update it
     function read() {
-      if (path === "") {
-        arrived("")
-      } else if (running) {
+      if (running) {
         stale = true
+      } else if (path === "") {
+        arrived("")
       } else {
         command = ["timeout", "-k", "1", "5", "head", "-c", String(limit + 1), "--", path]
         running = true
@@ -126,7 +126,7 @@ QtObject {
 
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: reader.arrived(text.length > reader.limit ? "" : text)
+      onStreamFinished: if (!reader.stale) reader.arrived(text.length > reader.limit ? "" : text)
     }
     onExited: if (stale) {
       stale = false

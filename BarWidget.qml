@@ -33,6 +33,8 @@ BarWidget {
   property var ownState: Model.parseState("")
   property var ownOverrides: ({})
   property bool ownLoaded: false
+  // On the state owner: the panel that closed itself for a picture or video and comes back after it.
+  property var mediaPanel: null
   readonly property var feedState: ownsState ? ownState : stateOwner.feedState
   // false until items.json was read (or found missing) once; the feed's empty state waits for it.
   readonly property bool stateLoaded: ownsState ? ownLoaded : stateOwner.stateLoaded

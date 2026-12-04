@@ -32,13 +32,9 @@ Ui.TextField {
   // Qt's own copy sets no sensitive hint, and a field can hold a private feed URL with a token in it.
   // cut: the selection is deleted only once the copy succeeded (the field has no undo), and only if it is unchanged.
   function copySelection(cut) {
-    if (echoMode !== TextInput.Normal || selectionStart === selectionEnd || copier.running) return
-    copier.text = text.slice(selectionStart, selectionEnd)
-    copier.cut = cut === true
-    copier.cutFrom = selectionStart
-    copier.cutTo = selectionEnd
-    copier.stdinEnabled = true
-    copier.running = true
+    if (echoMode !== TextInput.Normal || selectionStart === selectionEnd) return
+    copier.next = { text: text.slice(selectionStart, selectionEnd), cut: cut === true, from: selectionStart, to: selectionEnd }
+    copier.start()
   }
 
   // Qt copies a mouse selection to the primary selection on release, with no sensitive hint and even read-only, so
@@ -55,27 +51,34 @@ Ui.TextField {
 
   Process {
     id: copier
-    property string text: ""
-    property bool cut: false
-    property int cutFrom: 0
-    property int cutTo: 0
+    property var job: null
+    // The latest copy asked for while one runs.
+    property var next: null
+    function start() {
+      if (running || !next) return
+      job = next
+      next = null
+      stdinEnabled = true
+      running = true
+    }
     environment: ({ OMABOX_COPY: "sensitive" })
     command: Model.bounded(["bash", "-c", Model.COPY_SCRIPT], Model.SMALL_OUTPUT_BYTES, 10)
     // Turning stdin off closes it, the EOF the copy waits for.
     onStarted: {
-      write(text)
-      text = ""
+      write(job.text)
       stdinEnabled = false
     }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        if (copier.cut && /::exit 0$/.test(text) && field.selectionStart === copier.cutFrom
-            && field.selectionEnd === copier.cutTo)
-          field.edit(copier.cutFrom, copier.cutTo, "")
-        copier.cut = false
+        var job = copier.job
+        copier.job = null
+        if (job.cut && /::exit 0$/.test(text) && field.selectionStart === job.from && field.selectionEnd === job.to
+            && field.text.slice(job.from, job.to) === job.text)
+          field.edit(job.from, job.to, "")
       }
     }
+    onExited: Qt.callLater(start)
   }
 
   Process {
@@ -91,6 +94,11 @@ Ui.TextField {
       }
     }
   }
+
+  // A paste never lands in a form opened later, and Enter waits for it: accepted here, it skips every onPressed.
+  onActiveFocusChanged: if (!activeFocus) paster.running = false
+  Keys.onReturnPressed: function(event) { event.accepted = paster.running }
+  Keys.onEnterPressed: function(event) { event.accepted = paster.running }
 
   Keys.onPressed: function(event) {
     var from = selectionStart
