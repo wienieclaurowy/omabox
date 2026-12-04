@@ -1618,6 +1618,23 @@ class ImageTest(unittest.TestCase):
         omabox.prune_images({"items": [{"html": body}]}, self.dir, later)
         self.assertEqual([path.name for path in self.dir.iterdir()], omabox.IMAGE_REF_RE.findall(body))
 
+    def test_prune_spares_an_old_picture_taken_into_use_meanwhile(self):
+        url, real_utime = "https://blog.example/a.png", os.utime
+        self.served[url] = png(64, 48)
+        name, *_ = omabox.cache_image(url, self.fetch, self.dir, omabox.MAX_IMAGE_BYTES)
+        os.utime(self.dir / name, (0, 0))
+        pruning = threading.Thread(target=omabox.prune_files, args=(self.dir, set()))
+
+        def utime(*args):
+            pruning.start()
+            pruning.join(0.3)
+            real_utime(*args)
+
+        with mock.patch.object(omabox.os, "utime", utime):
+            omabox.cache_image(url, self.fetch, self.dir, omabox.MAX_IMAGE_BYTES)
+        pruning.join()
+        self.assertTrue((self.dir / name).exists())
+
     def test_prune_spares_pictures_written_moments_ago(self):
         (self.dir).mkdir(parents=True)
         fresh, old = self.dir / "0123456789abcdef0123.png", self.dir / "abcdef0123456789abcd.png"

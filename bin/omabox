@@ -1053,16 +1053,32 @@ def store_picture(path, data):
     replace_private(path, data)
 
 
+@contextlib.contextmanager
+def cache_locked(directory):
+    """Between pruning a picture folder and marking one of its pictures as in use; not locked(), which other threads of
+    this process pass."""
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def cache_image(src, fetch, directory, limit, box=PICTURE_BOX, max_pixels=MAX_PICTURE_PIXELS):
     """(file name, width, height) of the picture at src in the cache directory, downloaded and re-encoded the first
     time, or None when the bytes are no PNG, JPEG, GIF or WebP, declare more than max_pixels or do not re-encode.
     Tracking pixels are not cached."""
     stem = hashlib.sha1(src.encode()).hexdigest()[:20]
-    cached = next(iter(directory.glob(stem + ".*")), None) if directory.exists() else None
+    cached = None
+    if directory.exists():
+        with cache_locked(directory):
+            cached = next(iter(directory.glob(stem + ".*")), None)
+            if cached:
+                # a fresh mtime keeps prune_files off a picture about to be referenced again
+                with contextlib.suppress(OSError):
+                    os.utime(cached)
     if cached:
-        # a fresh mtime keeps prune_files off a picture about to be referenced again
-        with contextlib.suppress(OSError):
-            os.utime(cached)
         data = cached.read_bytes()
         info = image_info(data)
         if info and plain_picture(data) and not oversized(info[1], info[2], box):
@@ -1168,7 +1184,7 @@ def prune_files(directory, used, now=None):
     cutoff = (now or time.time()) - PRUNE_GRACE_SECONDS
     for path in directory.iterdir():
         if path.name not in used:
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError), cache_locked(directory):
                 if path.stat().st_mtime < cutoff:
                     path.unlink()
 
