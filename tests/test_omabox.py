@@ -3493,16 +3493,19 @@ class XTokenTest(unittest.TestCase):
         state = omabox.load_state(Path(tempfile.mkdtemp()) / "missing.json")
         state["errors"]["B"] = "URLError: timed out"
 
-        def gather(snapshot, source, stamp):
-            fetched.append(source["name"])
-            error = omabox.X_TOKEN_ERROR if source["name"] == "A" else ""
-            return omabox.Gathered(source["name"], source["url"], stamp, error, store=lambda state: 0)
+        def fetch(source, error):
+            if not error:
+                fetched.append(source["name"])
+            error = omabox.X_TOKEN_ERROR if source["name"] == "A" else error
+            result = omabox.Gathered(source["name"], source["url"], "t", error, store=lambda state: 0)
+            with contextlib.redirect_stderr(io.StringIO()):
+                result(state)
+            return result
 
-        results = omabox.gather_via_rsshub(state, sources, "t", gather)
+        omabox.fetch_via_rsshub(sources, fetch)
         self.assertEqual(fetched, ["A", "Repo"])
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual([result(state) for result in results], [0, 0, 0])
         self.assertEqual(state["errors"]["B"], omabox.X_TOKEN_ERROR)
+        self.assertEqual(state["failing_since"]["B"], "t")
 
     def test_a_fetch_replaces_the_token_error_of_the_last_run(self):
         state = omabox.load_state(Path(tempfile.mkdtemp()) / "missing.json")
@@ -3511,14 +3514,14 @@ class XTokenTest(unittest.TestCase):
         sources = [{"name": "A", "url": self.ROUTE, "icon": "*"}, {"name": "B", "url": self.ROUTE, "icon": "*"}]
         fetched = []
 
-        def gather(snapshot, source, stamp):
+        def fetch(source, error):
             fetched.append(source["name"])
-            return omabox.gather_source(snapshot, source, stamp, get=lambda url, cached: (empty, {}))
+            result = omabox.gather_source(state, source, "t", get=lambda url, cached: (empty, {}))
+            result(state)
+            return result
 
-        results = omabox.gather_via_rsshub(state, sources, "t", gather)
         with contextlib.redirect_stdout(io.StringIO()):
-            for result in results:
-                result(state)
+            omabox.fetch_via_rsshub(sources, fetch)
         self.assertEqual(fetched, ["A", "B"])
         self.assertEqual(state["errors"], {})
 
@@ -4053,19 +4056,6 @@ class StaleTest(unittest.TestCase):
         self.fetch(state, "2026-09-23T08:00:00Z", urllib.error.URLError("timed out"))
         self.fetch(state, "2026-09-24T08:00:00Z", (RSS_FEED, {}))
         self.assertEqual((state["errors"], state["failing_since"]), ({}, {}))
-
-    def test_rsshub_shortcut_starts_a_streak_too(self):
-        base = omabox.RSSHUB_BASE
-        state = {"errors": {}}
-
-        def gather(snapshot, source, stamp):
-            return omabox.Gathered(source["name"], source["url"], stamp, omabox.X_TOKEN_ERROR)
-
-        results = omabox.gather_via_rsshub(state, [{"name": "A", "url": f"{base}/twitter/user/a"},
-                                                   {"name": "B", "url": f"{base}/twitter/user/b"}], "t", gather)
-        with contextlib.redirect_stderr(io.StringIO()):
-            results[1](state)
-        self.assertEqual(state["failing_since"], {"B": "t"})
 
     def test_failing_warns_from_three_days(self):
         state = self.fresh()
@@ -5668,7 +5658,7 @@ class FetchLockTest(unittest.TestCase):
     def test_a_source_changed_before_its_turn_is_not_contacted(self):
         tides = {"name": "Tides", "url": self.url, "cadence": "daily"}
         x_source = {"name": "Rowan", "url": f"{omabox.RSSHUB_BASE}/twitter/user/rowanvale", "cadence": "daily"}
-        for change in ([], [{**tides, "url": self.url + "?new"}], [{**tides, "cadence": "paused"}]):
+        for change in ([], [{**tides, "cadence": "paused"}]):
             with self.subTest(change):
                 omabox.save_sources([tides, x_source])
                 with mock.patch.object(omabox, "wait_for_network", lambda hosts: omabox.save_sources(change) or True), \
@@ -5731,6 +5721,151 @@ class FetchLockTest(unittest.TestCase):
         self.assertEqual(lans, [True, False])
         article.assert_not_called()
         self.assertEqual(len(omabox.load_state()["items"]), 2)
+
+    def test_a_source_renamed_or_changed_before_its_turn_is_fetched_as_it_is_then(self):
+        tides = {"name": "Tides", "url": self.url, "cadence": "daily"}
+        for change in ({**tides, "name": "Coast"}, {**tides, "url": self.url + "?new"}):
+            with self.subTest(change):
+                omabox.save_sources([tides])
+                omabox.save_state({"items": []})
+                requests = self.requests
+                with mock.patch.object(omabox, "wait_for_network", lambda hosts: omabox.save_sources([change]) or True):
+                    self.fetch()
+                self.assertEqual(self.requests, requests + 1)
+                self.assertEqual(list(omabox.load_state()["fetched"]), [change["name"]])
+
+    def test_a_change_made_while_a_result_waits_to_be_stored_counts(self):
+        tides = {"name": "Tides", "url": self.url, "cadence": "daily"}
+        changes, real_locked = [], omabox.locked
+
+        def locked(path=None):
+            if path is None and changes:
+                changes.pop()()
+            return real_locked(path)
+
+        def mute():
+            omabox.save_sources([{**tides, "mute": ["ferry"]}])
+
+        def unmute():
+            omabox.save_state({"items": [], "http": {}})
+
+        for change, titles in ((mute, ["Tide tables"]), (unmute, ["Tide tables", "Ferry news"])):
+            with self.subTest(change.__name__):
+                omabox.save_sources([tides])
+                omabox.save_state({"items": [], "http": {"Tides": {"etag": "1"}}})
+                requests, changes[:] = self.requests, [change]
+                with mock.patch.object(omabox, "locked", locked):
+                    self.fetch()
+                self.assertEqual([item["title"] for item in omabox.load_state()["items"]], titles)
+                self.assertEqual(self.requests, requests + 2)
+
+    def test_only_a_pause_set_before_a_fetch_of_everything_ends_with_it(self):
+        def pause(duration="3d"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                omabox.cmd_pause(argparse.Namespace(duration=duration))
+
+        pause()
+        self.fetch()
+        self.assertNotIn("paused_until", omabox.load_state())
+        pause("1d")
+        self.during = pause
+        self.fetch()
+        self.assertTrue(omabox.paused(omabox.load_state(), datetime.now(timezone.utc) + timedelta(days=2)))
+
+    def test_the_delivery_toast_follows_the_sources_and_the_pause_at_its_end(self):
+        tides = {"name": "Tides", "url": self.url, "cadence": "daily"}
+        ferries = {"name": "Ferries", "url": self.url + "?ferries", "cadence": "daily"}
+
+        def remove_tides():
+            if omabox.load_state()["items"]:
+                omabox.save_sources([ferries])
+
+        def pause():
+            if omabox.load_state()["items"]:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    omabox.cmd_pause(argparse.Namespace(duration="1d"))
+
+        for during, toasts in ((remove_tides, [{"Ferries": 1}]), (pause, [])):
+            with self.subTest(during.__name__), mock.patch.object(omabox, "UNREAD_ON_FIRST_FETCH", 1), \
+                    mock.patch.object(omabox, "notify_delivery") as toast, \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                omabox.save_sources([tides, ferries])
+                omabox.save_state({"items": []})
+                self.during = during
+                omabox.cmd_fetch(argparse.Namespace(offline=False, all=False, only=None, notify=True, retry=False))
+                self.assertEqual([call.args[0] for call in toast.call_args_list], toasts)
+
+    def test_a_version_command_removed_during_the_fetch_does_not_run(self):
+        source = {"name": "Tides", "url": self.url, "cadence": "daily"}
+        omabox.save_sources([{**source, "version_command": "echo 1.0.0"}])
+        self.during = lambda: omabox.save_sources([source])
+        with mock.patch.object(omabox, "installed_version") as version:
+            self.fetch()
+        version.assert_not_called()
+
+    def test_x_sources_are_fetched_again_when_a_rejected_token_is_replaced_before_the_end(self):
+        token_path, seen = self.root / "x-token", []
+        omabox.save_x_token("a1" * 20, token_path)
+        omabox.save_sources([{"name": name, "url": f"{omabox.RSSHUB_BASE}/twitter/user/{name}", "cadence": "daily"}
+                             for name in ("rowan", "maple")])
+
+        def gather(_snapshot, source, stamp):
+            seen.append((source["name"], omabox.saved_x_token()[:2]))
+            return omabox.Gathered(source["name"], source["url"], stamp, "" if seen[-1][1] == "b2" else omabox.X_TOKEN_ERROR,
+                                   store=lambda state: omabox.record_success(state, source["name"], stamp))
+
+        @contextlib.contextmanager
+        def session(_needed):
+            yield
+            omabox.save_x_token("b2" * 20, token_path)
+
+        with mock.patch.object(omabox, "X_TOKEN_PATH", token_path), mock.patch.object(omabox, "rsshub_session", session), \
+                mock.patch.object(omabox, "wait_for_network", lambda hosts: True), \
+                mock.patch.object(omabox, "gather_source", gather):
+            self.fetch()
+        self.assertEqual(seen, [("rowan", "a1"), ("rowan", "b2"), ("maple", "b2")])
+        self.assertEqual(omabox.load_state()["errors"], {})
+
+    def test_a_new_x_source_is_fetched_again_when_the_token_changes_meanwhile(self):
+        token_path, used = self.root / "x-token", []
+        omabox.save_x_token("a1" * 20, token_path)
+        found = {"url": f"{omabox.RSSHUB_BASE}/twitter/user/rowan", "title": "Rowan"}
+
+        @contextlib.contextmanager
+        def session(needed):
+            self.assertTrue(needed())
+            with mock.patch.object(omabox, "RSSHUB_TOKEN", (token_path, omabox.saved_x_token(token_path))):
+                yield
+
+        def gather(_snapshot, source, stamp, get):
+            used.append(omabox.RSSHUB_TOKEN[1][:2])
+            omabox.save_x_token("b2" * 20, token_path)
+            return omabox.Gathered(source["name"], source["url"], stamp,
+                                   store=lambda state: omabox.record_success(state, source["name"], stamp))
+
+        with mock.patch.object(omabox, "rsshub_session", session), mock.patch.object(omabox, "gather_source", gather), \
+                mock.patch.object(omabox, "discover", lambda url: found), contextlib.redirect_stdout(io.StringIO()):
+            omabox.cmd_add(argparse.Namespace(url=found["url"], name="Rowan", cadence="daily"))
+        self.assertEqual(used, ["a1", "b2"])
+        self.assertEqual(list(omabox.load_state()["fetched"]), ["Rowan"])
+
+    def test_a_change_before_a_waiting_lookup_or_after_connecting_stops_there(self):
+        gone = []
+        slots = mock.Mock(acquire=lambda timeout: gone.append(1) or True)
+        with mock.patch.object(omabox, "LOOKUPS_RUNNING", slots), mock.patch.object(omabox.socket, "getaddrinfo") as lookup, \
+                omabox.only_while(lambda: not gone), self.assertRaisesRegex(TimeoutError, "removed, paused or changed"):
+            omabox.lookup_host("tides.example", 443)
+        lookup.assert_not_called()
+        slots.release.assert_called_once()
+        gone.clear()
+        with mock.patch.object(omabox.socket.socket, "connect", lambda sock, address: gone.append(1)), \
+                omabox.only_while(lambda: not gone), self.assertRaisesRegex(TimeoutError, "removed, paused or changed"):
+            omabox.connect_private(("127.0.0.1", 443), timeout=1)
+
+    def test_a_refusal_lasts_even_when_the_source_is_wanted_again(self):
+        answers = iter([True, False, True])
+        with omabox.only_while(lambda: next(answers)) as wanted:
+            self.assertEqual([wanted(), wanted(), wanted()], [True, False, False])
 
     def test_a_change_during_the_lookup_or_the_connection_stops_the_request(self):
         tides = {"name": "Tides", "url": self.url, "cadence": "daily"}
@@ -5877,8 +6012,8 @@ class FetchLockTest(unittest.TestCase):
         omabox.save_sources([{"name": "Tides", "url": self.url, "cadence": "daily", "icon": "*",
                               "version_command": "echo v1.2.3"}])
         loads, versions, wait = self.tick()
-        # the tick's own read, one per stored source, one to finish the delivery
-        self.assertEqual((loads, versions, self.requests), (3, 1, 1))
+        # the tick's own read, two per stored source, one to finish the delivery
+        self.assertEqual((loads, versions, self.requests), (4, 1, 1))
         self.assertEqual(omabox.load_state()["installed"], {"Tides": "1.2.3"})
         self.assertGreaterEqual(wait, omabox.TICK_MIN_SECONDS)
         loads, versions, wait = self.tick()

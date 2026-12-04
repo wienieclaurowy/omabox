@@ -294,6 +294,7 @@ def lookup_host(host, port, deadline=None, **kwargs):
 
     worker = threading.Thread(target=resolve, name="omabox-lookup", daemon=True)
     try:
+        check_wanted()
         worker.start()
     except BaseException:
         LOOKUPS_RUNNING.release()
@@ -350,10 +351,18 @@ def budget_end():
 @contextlib.contextmanager
 def only_while(wanted):
     """Every name lookup, connection and request inside, on this thread, asks wanted() right before it starts: the
-    waits between them (Reddit's pace, a slow name server) can outlast the source."""
-    BUDGET.wanted = wanted
+    waits between them (Reddit's pace, a slow name server) can outlast the source. Yields the question, which stays
+    False once it was: what a refused request left out would be missing from the result."""
+    refused = []
+
+    def still_wanted():
+        if not refused and not wanted():
+            refused.append(True)
+        return not refused
+
+    BUDGET.wanted = still_wanted
     try:
-        yield
+        yield still_wanted
     finally:
         BUDGET.wanted = None
 
@@ -462,6 +471,8 @@ def connect_checked(address, timeout, source_address, public, deadline=None):
                 sock.bind(source_address)
             check_wanted()
             sock.connect(sockaddr)
+            # before a TLS handshake, which names the host
+            check_wanted()
             if deadline is not None:
                 sock.settimeout(deadline.left(per_read(timeout)))
             return sock
@@ -549,6 +560,7 @@ class PinnedProxyHTTPSConnection(PinnedTunnel, DeadlineConnection, http.client.H
     def connect(self):
         self.clamp()
         http.client.HTTPConnection.connect(self)
+        check_wanted()
         self.sock.settimeout(self.deadline.left(self.per_read))
         self.sock = self._context.wrap_socket(self.sock, server_hostname=self.server_name)
 
@@ -4771,17 +4783,21 @@ def gather_source(snapshot, source, stamp, get=download_feed, extract=fetch_arti
         return Gathered(name, url, stamp, error=fetch_error(error, url))
 
 
-def gather_current(snapshot, stamp, current, *get):
-    """gather_source for the source current() returns, started over when any of its settings changes midway, so no
-    request runs on an earlier LAN or full-text choice. None once current() has no source."""
-    source = current()
-    while source:
-        with only_while(lambda source=source: current() == source):
-            result = gather_source(snapshot, source, stamp, *get)
-        latest = current()
-        if latest == source:
-            return result
-        source = latest
+def fetch_current(stamp, current, live, gather=None):
+    """Gathers the source current() returns and stores the result, which it returns; None once current() has no source.
+    A result is stored only under the state lock and only when, up to then, nothing it was built on changed: the
+    source's settings, its stored validators (unmute drops them) or the X token. Otherwise the source is gathered again."""
+    while source := current():
+        snapshot = live()
+        with only_while(lambda source=source: current() == source) as unchanged:
+            result = (gather or gather_source)(snapshot, source, stamp)
+        with locked():
+            refuse_old_x_token()
+            state = load_state()
+            if unchanged() and state["http"].get(source["name"]) == snapshot["http"].get(source["name"]):
+                result(state)
+                save_state(state)
+                return result
     return None
 
 
@@ -4836,18 +4852,13 @@ def fetch_source(state, source, stamp, get=download_feed, extract=fetch_article)
     return gather_source(state, source, stamp, get, extract)(state)
 
 
-def gather_via_rsshub(snapshot, sources, stamp, gather=gather_source):
+def fetch_via_rsshub(sources, fetch):
     """After X rejects the token RSSHub drops it and serves later user routes as empty guest feeds (200),
     so the X sources after the first rejection get its error instead of a fetch."""
-    results, rejected = [], False
+    rejected = False
     for source in sources:
-        if rejected and "/twitter/" in source["url"]:
-            results.append(Gathered(source["name"], source["url"], stamp, error=X_TOKEN_ERROR))
-            continue
-        result = gather(snapshot, source, stamp)
-        results.append(result)
-        rejected = rejected or result.error == X_TOKEN_ERROR
-    return results
+        result = fetch(source, X_TOKEN_ERROR if rejected and "/twitter/" in source["url"] else "")
+        rejected = rejected or result is not None and result.error == X_TOKEN_ERROR
 
 
 def network_error(text):
@@ -5061,81 +5072,92 @@ def cmd_fetch(args, live=None):
 def run_fetch(args, live):
     # Network work runs outside the state lock, against a snapshot: panel actions take the lock and must not wait
     # on it. The lock is taken only to store the results into items.json as it is by then.
-    sources = load_sources()
-    snapshot = live()
-    due = due_sources(sources, snapshot, args)
-    if args.retry and not due:
+    opening, pause = load_sources(), live().get("paused_until")
+    if args.retry and not due_sources(opening, live(), args):
         return None
+    known = {source[key] for source in opening for key in ("name", "url")}
+    settled = {}  # (name, url) of each source stored so far; for a failed RSSHub one, the X token saved at its turn
 
     def still_due(source):
         current = listed(source["name"], source["url"])
         return current if current and due_sources([current], live(), args) else None
 
+    def remaining():
+        """The due sources as they are set up now: one renamed, changed or resumed after its turn is here again, and an
+        X source that failed on a token changed since. One added meanwhile is not: `omabox add` fetches it."""
+        return [source for source in due_sources(load_sources(), live(), args)
+                if known & {source["name"], source["url"]} and still_due(source)
+                and ((key := (source["name"], source["url"])) not in settled or x_token_changed(settled[key]))]
+
     def hosts():
-        return (host for source in due if (host := fetch_host(source["url"])) and still_due(source))
+        return (host for source in remaining() if (host := fetch_host(source["url"])) and still_due(source))
 
     if not wait_for_network(hosts):
         print("network: no DNS answer after 60s, fetching anyway", file=sys.stderr)
     stamp = now_iso()
-    versions = {}
-    for source in load_sources():
-        if source.get("version_command"):
-            version = installed_version(source["version_command"])
-            if version:
-                versions[source["name"]] = version
-    added, stored = {}, set()
 
-    def store(result):
+    def fetch(source, error=""):
         # each source is saved as it finishes: a tick ended at its deadline keeps them, and the next one skips
-        # them as fetched. sources.toml is read again so a source added, removed or renamed meanwhile stays as is.
-        with locked():
-            if x_token_changed():
-                return result  # not stored: its turn comes again in a container with the new token
-            state = load_state()
-            if listed(result.name, result.url):
-                added[result.name] = result(state)
-                save_state(state)
-        stored.add(result.name)
+        # them as fetched
+        failed = (lambda *_: Gathered(source["name"], source["url"], stamp, error)) if error else None
+        result = fetch_current(stamp, lambda: still_due(source), live, failed)
+        if result:
+            settled[source["name"], source["url"]] = token if result.error and needs_rsshub(source["url"]) else None
         return result
 
-    def gather(snapshot, source, stamp):
-        # minutes can pass before a source's turn: the network, RSSHub's start and the sources before it
-        result = gather_current(snapshot, stamp, lambda: still_due(source))
-        return store(result or Gathered(source["name"], source["url"], stamp, store=lambda state: 0))
-
-    for source in due:
-        if not needs_rsshub(source["url"]):
-            gather(snapshot, source, stamp)
-    while via_rsshub := [source for source in due if needs_rsshub(source["url"]) and source["name"] not in stored
-                         and still_due(source)]:
-        try:
-            with rsshub_session(lambda: any(map(still_due, via_rsshub))):
-                for result in gather_via_rsshub(snapshot, via_rsshub, stamp, gather=gather):
-                    if result.name not in stored:
-                        store(result)
-        except XTokenChanged:
-            continue
-        except Exception as error:
-            for source in via_rsshub:
-                if source["name"] not in stored:
-                    store(Gathered(source["name"], source["url"], stamp, error=f"RSSHub: {error}"))
-            print(shown(f"RSSHub: {error}"), file=sys.stderr)
-    with locked():
-        state = load_state()
-        sources = load_sources()
-        current = {source["name"] for source in sources}
-        state["installed"].update({name: version for name, version in versions.items() if name in current})
-        prune(state, sources)
-        if paused(state) and not args.all and not args.offline:
-            print(f"paused until {state['paused_until']}")
-        elif not args.offline and not args.only and not args.retry:
-            state["delivered"] = stamp
-            state.pop("paused_until", None)
-        waiting = token_notice(state, args.notify)
-        save_state(state)
+    while True:
+        while due := remaining():
+            token = None, saved_x_token()
+            for source in due:
+                settled.pop((source["name"], source["url"]), None)
+                if not needs_rsshub(source["url"]):
+                    fetch(source)
+            via_rsshub = [source for source in due if needs_rsshub(source["url"]) and still_due(source)]
+            if not via_rsshub:
+                continue
+            try:
+                with rsshub_session(lambda: any(map(still_due, via_rsshub))):
+                    fetch_via_rsshub(via_rsshub, fetch)
+            except XTokenChanged:
+                continue
+            except Exception as error:
+                for source in via_rsshub:
+                    if (source["name"], source["url"]) not in settled:
+                        fetch(source, f"RSSHub: {error}")
+                print(shown(f"RSSHub: {error}"), file=sys.stderr)
+        # read last: an update during the fetch leaves the new version to it. Each command can take seconds, so the
+        # source and its command are read again before it runs.
+        versions = {}
+        for source in load_sources():
+            command = (listed(source["name"], source["url"]) or {}).get("version_command")
+            if command and (version := installed_version(command)):
+                versions[source["name"]] = version
+        with locked():
+            if remaining():
+                continue
+            state = load_state()
+            sources = load_sources()
+            current = {source["name"] for source in sources}
+            state["installed"].update({name: version for name, version in versions.items() if name in current})
+            prune(state, sources)
+            held = paused(state) and not args.all
+            if held and not args.offline:
+                print(f"paused until {state['paused_until']}")
+            elif not args.offline and not args.only and not args.retry:
+                state["delivered"] = stamp
+                # a Pause set during this run stays
+                if state.get("paused_until") == pause:
+                    state.pop("paused_until", None)
+            waiting = token_notice(state, args.notify and not held)
+            save_state(state)
+        break
     if waiting:
         notify_token_rejected(waiting)
-    if args.notify and sum(added.values()) > 0:
+    added = {}
+    for item in state["items"]:
+        if item.get("fetched") == stamp and not item["read"]:
+            added[item["source"]] = added.get(item["source"], 0) + 1
+    if added and args.notify and not held:
         notify_delivery(added)
     return state
 
@@ -5227,18 +5249,16 @@ def cmd_add(args):
         sources.append(source)
         save_sources(sources)
     print(f"added {shown(name)}: {shown(found['url'])}")
-    if args.cadence != "paused":
-        def wanted():
-            current = listed(name, source["url"])
-            return current if current and current["cadence"] != "paused" else None
 
-        with rsshub_session(needs_rsshub(source["url"])):
-            result = gather_current(load_state(), now_iso(), wanted, discovered_or_download)
-            with locked():
-                state = load_state()
-                if result and wanted() and not x_token_changed():
-                    result(state)
-                    save_state(state)
+    def wanted():
+        current = listed(name, source["url"])
+        return current if current and current["cadence"] != "paused" else None
+
+    while wanted():
+        # the X token changed: again, in a container with the new one
+        with contextlib.suppress(XTokenChanged), rsshub_session(needs_rsshub(source["url"]) and wanted):
+            fetch_current(now_iso(), wanted, LiveState(), functools.partial(gather_source, get=discovered_or_download))
+            return
 
 
 def cmd_remove(args):
