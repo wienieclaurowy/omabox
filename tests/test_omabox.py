@@ -2733,7 +2733,7 @@ class NotificationArchiveTest(unittest.TestCase):
         shown, forgotten = f"{int(ts * 1000)}-1.json", f"{int(ts * 1000)}-2.json"
         omabox.main(["forget-notification", forgotten])
         # closing: already out of live.json, not yet in history.json
-        omabox.main(["clear-notifications", "--", shown])
+        omabox.main(["forget-notification", "--", shown])
         (popup / "history.json").write_text(json.dumps([self.store_row(ts, 1, "one"), self.store_row(ts, 2, "two")]))
         omabox.archive_notifications()
         self.assertEqual(omabox.note_rows(), [])
@@ -2761,7 +2761,7 @@ class NotificationArchiveTest(unittest.TestCase):
         (popup / "history.json").write_text(json.dumps([self.store_row(ts + 2, 2, "closed"), self.store_row(ts + 1, 1, "shown")]))
         (popup / "live.json").write_text(json.dumps([self.store_row(ts + 3, 3, "toast")]))
         omabox.archive_notifications()
-        omabox.main(["clear-notifications", "--", shown])
+        omabox.main(["forget-notification", "--", shown])
         omabox.archive_notifications()
         self.assertEqual([row.split("\t")[0] for row in omabox.note_rows()], [toast, closed])
 
@@ -6298,7 +6298,7 @@ TestCase {{
     answer(old)
     compare(notifications.length, 1)
     refreshNotifications()
-    removeNotifications(["clear-notifications"])
+    removeNotifications(["forget-notification", "--", "1-1.json"])
     notifications = []
     refreshNotifications()
     answer(old)
@@ -6309,7 +6309,7 @@ TestCase {{
     answer("::exit 0")
     compare(notifications.length, 0)
     refreshNotifications()
-    removeNotifications(["clear-notifications"])
+    removeNotifications(["forget-notification", "--", "1-1.json"])
     done(1, "disk full")
     answer(old)
     compare(notifications.length, 0)

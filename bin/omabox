@@ -7041,10 +7041,6 @@ def remember_cleared():
 
 
 def cmd_clear_notifications(args):
-    if args.names:
-        # one that arrived after the panel read its list was never shown: it stays
-        cmd_forget_notification(args)
-        return
     with locked(NOTE_ARCHIVE_DIR):
         remember_cleared()
         for folder in (NOTE_ARCHIVE_DIR, NOTE_POPUP_DIR):
@@ -7294,7 +7290,6 @@ def main(argv=None):
     forget.add_argument("names", nargs="+")
     forget.set_defaults(func=cmd_forget_notification)
     clear = sub.add_parser("clear-notifications", help="empty the notification archive")
-    clear.add_argument("names", nargs="*", help="only these: the file names the panel shows")
     clear.set_defaults(func=cmd_clear_notifications)
     doctor = sub.add_parser("doctor", help="check delivery, sources, cache and tools")
     doctor.set_defaults(func=cmd_doctor)
