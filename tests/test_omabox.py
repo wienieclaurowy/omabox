@@ -3289,6 +3289,38 @@ class RsshubTest(unittest.TestCase):
         self.assertEqual(engine.containers, {})
         self.assertFalse(os.path.lexists(omabox.rsshub_marker()))
 
+    def test_no_start_while_an_earlier_container_cannot_be_removed(self):
+        class Stuck(FakeEngine):
+            stuck = True
+
+            def __call__(self, argv, **kwargs):
+                if self.stuck and argv[1] in ("stop", "rm"):
+                    self.calls.append(argv)
+                    return subprocess.CompletedProcess(argv, 1, "", "device or resource busy")
+                result = super().__call__(argv, **kwargs)
+                if self.stuck and argv[1] == "run":
+                    return subprocess.CompletedProcess(argv, 125, "", "port is already allocated")
+                return result
+
+        engine = Stuck("docker")
+        with mock.patch.object(omabox.shutil, "which", lambda tool: f"/usr/bin/{tool}"):
+            # the first session's failed start stays up, the second finds it recorded: neither starts another
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    self.run_session(engine=engine)
+                self.assertEqual((sum(call[1] == "run" for call in engine.calls), len(engine.containers)), (1, 1))
+                self.assertTrue(omabox.rsshub_marker().exists())
+            engine.stuck = False
+            self.run_session(engine=engine)
+        self.assertEqual(engine.containers, {})
+        self.assertFalse(os.path.lexists(omabox.rsshub_marker()))
+
+    def test_an_older_release_marker_in_the_state_folder_outlasts_a_silent_engine(self):
+        marker, _ = self.leave_an_old_container(FakeEngine("docker"), omabox.private_dir(self.state.parent))
+        with mock.patch.object(omabox.shutil, "which", lambda tool: f"/usr/bin/{tool}"):
+            omabox.stop_stale_rsshub(lambda argv, **kw: subprocess.CompletedProcess(argv, 125, "", "down"))
+        self.assertTrue(marker.exists())
+
     def test_a_planted_marker_link_is_dropped_not_followed(self):
         victim = Path(tempfile.mkdtemp()) / "victim"
         victim.write_text('{"engine": "podman", "label": "%s"}' % ("3" * 32))

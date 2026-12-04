@@ -4089,6 +4089,9 @@ def rsshub_session(needed=True, run=subprocess.run, wait=wait_for_rsshub, check=
         # Under the lock no other run uses it, so a container of ours still up was left by a killed run: it goes.
         remove_old_rsshub(run, runtime)
         remove_stale_rsshub(run)
+        # a new start would overwrite the only record of a container that still holds the X token
+        if os.path.lexists(rsshub_marker()):
+            raise RuntimeError("an earlier RSSHub container could not be removed, so no new one was started")
         with rsshub_container(run, wait, token_path, engine, runtime, check):
             yield
 
@@ -4203,13 +4206,13 @@ def remove_container(run, record, graceful=False):
 
 def remove_stale_rsshub(run):
     """Under the RSSHub lock: removes what the marker records. A marker without a record, or for an engine no
-    longer installed, only goes itself."""
+    longer installed, only goes itself; one an older release left is remove_old_rsshub's."""
     record = read_rsshub_marker()
     if record is None:
         return
     if record and shutil.which(record["engine"]):
         remove_container(run, record)
-    else:
+    elif read_old_rsshub_marker(rsshub_marker()) is None:
         rsshub_marker().unlink(missing_ok=True)
 
 
@@ -4429,7 +4432,8 @@ def rsshub_container(run, wait, token_path, engine, runtime, check=check_rsshub)
             if started.returncode == 0 or not re.search(r"address already in use|port is already allocated",
                                                         started.stderr or "", re.I):
                 break
-            remove_container(run, record)
+            if not remove_container(run, record):
+                break
     finally:
         env_file.unlink(missing_ok=True)
     if started.returncode != 0:
