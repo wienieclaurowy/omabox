@@ -670,8 +670,8 @@ class XTokenChanged(OSError):
     pass
 
 
-def refuse_old_x_token():
-    if x_token_changed():
+def refuse_old_x_token(used=None):
+    if x_token_changed(used):
         raise XTokenChanged("the X token was changed meanwhile")
 
 
@@ -4179,8 +4179,14 @@ def rsshub_session(needed=True, run=subprocess.run, wait=wait_for_rsshub, check=
         if left:
             raise RuntimeError("an earlier RSSHub container may still be up, so no new one was started; once it is "
                                f"gone, delete {home_relative(left)}")
-        with rsshub_container(run, wait, token_path, engine, runtime, check):
-            yield
+        used = token_path, saved_x_token(token_path)
+        try:
+            with rsshub_container(run, wait, token_path, engine, runtime, check):
+                yield
+        except Exception:
+            # a new token ends the container at any point, so whatever failed then is no verdict on the new one
+            refuse_old_x_token(used)
+            raise
 
 
 def runtime_dir():
@@ -4504,6 +4510,7 @@ def rsshub_container(run, wait, token_path, engine, runtime, check=check_rsshub)
         record = {"engine": engine, "label": secrets.token_hex(16)}
         # a port taken between free_port() and the start makes the engine fail to publish it; another port is tried
         for _ in range(3):
+            refuse_old_x_token((token_path, token))
             # removing a failed try drops the marker; each start needs it first, or a kill leaves a container unfound
             write_rsshub_marker(record)
             port = free_port()
@@ -6152,7 +6159,7 @@ def load_replies(item_id, refresh=False, fetch=download, session=rsshub_session,
     # JSON, not RSS: only JSON Feed keeps each reply's avatar and the post it answers
     url = f"{RSSHUB_BASE}/twitter/tweet/{ref[0]}/status/{ref[1]}?format=json&sorted=false"
     try:
-        with session():
+        with session(lambda: listed(source["name"], source["url"])):
             if not listed(source["name"], source["url"]):
                 raise RuntimeError("the source was removed")
             token = RSSHUB_TOKEN

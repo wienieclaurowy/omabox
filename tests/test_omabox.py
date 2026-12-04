@@ -5215,7 +5215,7 @@ class RepliesTest(unittest.TestCase):
             setattr(omabox, key, value)
 
     @contextlib.contextmanager
-    def session(self):
+    def session(self, _needed):
         self.sessions += 1
         yield
 
@@ -5228,8 +5228,10 @@ class RepliesTest(unittest.TestCase):
 
     def test_a_source_removed_while_rsshub_starts_gets_no_replies_request(self):
         @contextlib.contextmanager
-        def slow_start():
+        def slow_start(needed):
+            self.assertTrue(needed())
             omabox.save_sources([])
+            self.assertFalse(needed())
             yield
 
         with self.assertRaisesRegex(ValueError, "the source was removed"):
@@ -5241,7 +5243,7 @@ class RepliesTest(unittest.TestCase):
         omabox.save_x_token("a1" * 20, token_path)
 
         @contextlib.contextmanager
-        def session():
+        def session(_needed):
             with mock.patch.object(omabox, "RSSHUB_TOKEN", (token_path, "a1" * 20)):
                 yield
             token_path.unlink()
@@ -5371,7 +5373,7 @@ class RepliesTest(unittest.TestCase):
         self.assertEqual(self.urls, [])
 
         @contextlib.contextmanager
-        def no_engine():
+        def no_engine(_needed):
             raise RuntimeError("X sources need podman or docker")
             yield
 
@@ -5948,6 +5950,25 @@ class FetchLockTest(unittest.TestCase):
         state = omabox.load_state()
         self.assertEqual((sorted(state["fetched"]), state["errors"]), (["maple", "rowan"], {}))
         self.assertEqual(engine.containers, {})
+
+    def test_a_token_changed_while_the_container_starts_is_no_failure_and_the_old_one_starts_no_other(self):
+        token_path = self.root / "x-token"
+        for during, starts in (("info", 0), ("run", 1)):
+            for reason in ("no such container", "address already in use"):
+                omabox.save_x_token("a1" * 20, token_path)
+                engine = FakeEngine()
+
+                def run(argv, during=during, engine=engine, reason=reason, **kwargs):
+                    if argv[1] == during:
+                        omabox.save_x_token("b2" * 20, token_path)
+                    done = engine(argv, **kwargs)
+                    return subprocess.CompletedProcess(argv, 125, "", reason) if argv[1] == "run" else done
+
+                with self.subTest(during=during, reason=reason), self.assertRaises(omabox.XTokenChanged), \
+                        omabox.rsshub_session(run=run, token_path=token_path, engine="podman"):
+                    self.fail("the session ran on an old token")
+                self.assertEqual(sum(argv[1] == "run" for argv in engine.calls), starts)
+                self.assertEqual((engine.containers, omabox.rsshub_marker().exists()), ({}, False))
 
     def test_changing_the_x_token_ends_the_container_that_holds_the_old_one(self):
         token_path, engine, ended = self.root / "x-token", FakeEngine(), []
