@@ -5718,6 +5718,55 @@ class FetchLockTest(unittest.TestCase):
         article.assert_not_called()
         self.assertEqual(len(omabox.load_state()["items"]), 2)
 
+    def test_a_change_during_the_lookup_or_the_connection_stops_the_request(self):
+        tides = {"name": "Tides", "url": self.url, "cadence": "daily"}
+        real_lookup, real_connect, real_dial = omabox.lookup_host, omabox.connect_private, omabox.socket.socket.connect
+        dialled = []
+
+        def dial(sock, address):
+            dialled.append(address)
+            real_dial(sock, address)
+
+        def pause():
+            with contextlib.redirect_stdout(io.StringIO()):
+                omabox.cmd_pause(argparse.Namespace(duration="1d"))
+
+        def unlist():
+            omabox.save_sources([])
+
+        for change in (pause, unlist):
+            def lookup(*args, change=change, **kwargs):
+                infos = real_lookup(*args, **kwargs)
+                change()
+                return infos
+
+            def connect(*args, change=change, **kwargs):
+                sock = real_connect(*args, **kwargs)
+                change()
+                return sock
+
+            for name, slow in (("lookup_host", lookup), ("connect_private", connect)):
+                with self.subTest(change=change.__name__, during=name):
+                    omabox.save_sources([tides])
+                    omabox.save_state({"items": []})
+                    dialled.clear()
+                    with mock.patch.object(omabox, name, slow), \
+                            mock.patch.object(omabox, "wait_for_network", lambda hosts: True), \
+                            mock.patch.object(omabox.socket.socket, "connect", dial), \
+                            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        omabox.cmd_fetch(argparse.Namespace(offline=False, all=False, only=None, notify=False, retry=False))
+                    self.assertEqual(len(dialled), int(name == "connect_private"))
+                    self.assertEqual(self.requests, 0)
+                    self.assertEqual(omabox.load_state()["errors"], {})
+
+    def test_rsshub_does_not_start_for_sources_gone_while_it_waited(self):
+        started = []
+        with mock.patch.object(omabox, "rsshub_container", lambda *a: started.append(a) or contextlib.nullcontext()), \
+                mock.patch.object(omabox, "remove_old_rsshub"), mock.patch.object(omabox, "remove_stale_rsshub"):
+            for needed in (False, True):
+                with omabox.rsshub_session(lambda needed=needed: needed, engine="podman"):
+                    self.assertEqual(len(started), int(needed))
+
     def tick(self):
         loads, versions = [], []
         real_load, real_version = omabox.load_state, omabox.installed_version

@@ -349,8 +349,8 @@ def budget_end():
 
 @contextlib.contextmanager
 def only_while(wanted):
-    """Every request, retry and name lookup inside, on this thread, asks wanted() right before it starts: the waits
-    between them (Reddit's pace, a slow server) can outlast the source."""
+    """Every name lookup, connection and request inside, on this thread, asks wanted() right before it starts: the
+    waits between them (Reddit's pace, a slow name server) can outlast the source."""
     BUDGET.wanted = wanted
     try:
         yield
@@ -358,11 +358,15 @@ def only_while(wanted):
         BUDGET.wanted = None
 
 
-def budgeted(seconds):
-    """seconds, or less when the thread's time budget ends sooner."""
+def check_wanted():
     wanted = getattr(BUDGET, "wanted", None)
     if wanted and not wanted():
         raise TimeoutError("the source was removed, paused or changed meanwhile")
+
+
+def budgeted(seconds):
+    """seconds, or less when the thread's time budget ends sooner."""
+    check_wanted()
     end = budget_end()
     if end is None:
         return seconds
@@ -422,6 +426,7 @@ class DeadlineConnection:
         self.response_class = functools.partial(DeadlineResponse, deadline=self.deadline, timeout=self.per_read)
 
     def clamp(self):
+        check_wanted()
         self.timeout = self.deadline.left(self.per_read)
 
     def connect(self):
@@ -429,8 +434,11 @@ class DeadlineConnection:
         super().connect()
 
     def send(self, data):
-        if self.sock is not None:
-            self.sock.settimeout(self.deadline.left(self.per_read))
+        # http.client connects inside its own send, which would leave no moment between connecting and sending
+        if self.sock is None:
+            self.connect()
+        check_wanted()
+        self.sock.settimeout(self.deadline.left(self.per_read))
         super().send(data)
 
 
@@ -452,6 +460,7 @@ def connect_checked(address, timeout, source_address, public, deadline=None):
                 sock.settimeout(timeout)
             if source_address:
                 sock.bind(source_address)
+            check_wanted()
             sock.connect(sockaddr)
             if deadline is not None:
                 sock.settimeout(deadline.left(per_read(timeout)))
@@ -2308,6 +2317,22 @@ def load_state(path=None):
     return state
 
 
+class LiveState:
+    """Calling it gives items.json as it is now, for reading only. It is parsed again only after it changed."""
+
+    mark = None
+
+    def __call__(self):
+        try:
+            info = STATE_PATH.stat()
+            mark = info.st_ino, info.st_mtime_ns
+        except FileNotFoundError:
+            mark = ()
+        if mark != self.mark:
+            self.state, self.mark = load_state(), mark
+        return self.state
+
+
 def recovered_file(state, path=None):
     """Name of the unreadable state file moved aside, while it is still there; "" otherwise."""
     name = (state.get("recovered") or {}).get("file", "")
@@ -4099,7 +4124,8 @@ def rsshub_session(needed=True, run=subprocess.run, wait=wait_for_rsshub, check=
                    engine=None):
     """Runs Omabox's own RSSHub container (rootless podman) only for the duration of a fetch, on a free loopback
     port, and checks the listener there is that container before any route is asked. The X token goes through a
-    0600 env file deleted right after start, never through argv, so it does not show up in ps or in error messages."""
+    0600 env file deleted right after start, never through argv, so it does not show up in ps or in error messages.
+    needed may be a function, asked again under the lock: the wait for it can outlast the sources."""
     if not needed:
         yield
         return
@@ -4111,6 +4137,9 @@ def rsshub_session(needed=True, run=subprocess.run, wait=wait_for_rsshub, check=
         # Under the lock no other run uses it, so a container of ours still up was left by a killed run: it goes.
         remove_old_rsshub(run, runtime)
         remove_stale_rsshub(run)
+        if callable(needed) and not needed():
+            yield
+            return
         # a new start would overwrite the only record of a container that still holds the X token
         old = runtime / RSSHUB_MARKER
         left = rsshub_marker() if os.path.lexists(rsshub_marker()) else old if read_old_rsshub_marker(old) else None
@@ -4964,29 +4993,29 @@ def fetching():
     return False
 
 
-def cmd_fetch(args, state=None):
-    """Returns the state it saved, None when it saved none. state: the caller's fresh read of items.json."""
+def cmd_fetch(args, live=None):
+    """Returns the state it saved, None when it saved none. live: the caller's LiveState."""
     with fetch_lock() as alone:
         if not alone:
             print("another fetch is running: skipped", file=sys.stderr)
             return None
         with contextlib.suppress(OSError):
             stop_stale_rsshub()
-        return run_fetch(args, state)
+        return run_fetch(args, live or LiveState())
 
 
-def run_fetch(args, snapshot=None):
+def run_fetch(args, live):
     # Network work runs outside the state lock, against a snapshot: panel actions take the lock and must not wait
     # on it. The lock is taken only to store the results into items.json as it is by then.
     sources = load_sources()
-    snapshot = snapshot or load_state()
+    snapshot = live()
     due = due_sources(sources, snapshot, args)
     if args.retry and not due:
         return None
 
     def still_due(source):
         current = listed(source["name"], source["url"])
-        return current if current and due_sources([current], snapshot, args) else None
+        return current if current and due_sources([current], live(), args) else None
 
     def hosts():
         return (host for source in due if (host := fetch_host(source["url"])) and still_due(source))
@@ -5024,7 +5053,7 @@ def run_fetch(args, snapshot=None):
     via_rsshub = [source for source in due if needs_rsshub(source["url"]) and still_due(source)]
     if via_rsshub:
         try:
-            with rsshub_session():
+            with rsshub_session(lambda: any(map(still_due, via_rsshub))):
                 for result in gather_via_rsshub(snapshot, via_rsshub, stamp, gather=gather):
                     if result.name not in stored:
                         store(result)
@@ -6251,7 +6280,8 @@ def cmd_tick(args):
             stop_stale_rsshub()
         with contextlib.suppress(OSError):
             plain_cache()
-        state = load_state()
+        live = LiveState()
+        state = live()
         action, _ = tick_plan(state)
         # No notification for the first delivery: it only seeds one unread post per source.
         notify = bool(state.get("delivered"))
@@ -6262,7 +6292,7 @@ def cmd_tick(args):
                 save_state(state)
         if action:
             args = argparse.Namespace(offline=False, all=False, only=None, notify=notify, retry=action == "retry")
-            state = cmd_fetch(args, state) or state
+            state = cmd_fetch(args, live) or state
         print(tick_plan(state)[1])
 
 
