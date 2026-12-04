@@ -75,7 +75,6 @@ Panel {
   // file of the notification whose action the first o showed (Model.actionStep); the second o runs it
   property string pendingAction: ""
   property bool viaReturn: false
-  property var cliQueue: []
   // HH:MM of the daily delivery (`omabox delivery`), "" until loaded; -/+ in sources move it, deliveryApply saves.
   property string deliveryTime: ""
   // From `omabox delivery --json`, refreshed while the panel is open: a fetch is running, and the name of an unreadable
@@ -93,7 +92,6 @@ Panel {
   // Rows the feed and notification lists show before they scroll (`omabox rows`); 0 fits them to the screen.
   property int feedRows: 0
   property int notificationRows: 0
-  property var cliDone: null
   // The welcome card shows on the feed until it is dismissed once; dismissing saves `welcomed` in shell.json.
   readonly property bool welcomed: setting("welcomed", false) === true
   readonly property bool welcoming: !welcomed && view === "feed" && !reading && mode === "list"
@@ -850,24 +848,9 @@ Panel {
     persistSettings({ hints: !root.hintsVisible })
   }
 
-  // ---- omabox CLI: the one writer of sources.toml and items.json. Arguments go on stdin (--args-on-stdin), never argv,
-  // which every local user can read: they carry feed URLs (private feeds hold tokens), source names and mute words.
+  // ---- omabox CLI: the one writer of sources.toml and items.json.
   function runCli(args, done) {
-    var queue = root.cliQueue.slice()
-    queue.push({ args: args, done: done })
-    root.cliQueue = queue
-    runNextCli()
-  }
-
-  function runNextCli() {
-    if (cliProc.running || root.cliQueue.length === 0) return
-    var job = root.cliQueue[0]
-    root.cliQueue = root.cliQueue.slice(1)
-    root.cliDone = job.done
-    cliProc.command = Model.bounded([root.omaboxBin, "--args-on-stdin"], Model.CLI_OUTPUT_BYTES, Model.CLI_SECONDS)
-    cliProc.stdinArgs = JSON.stringify(job.args) + "\n"
-    cliProc.stdinEnabled = true
-    cliProc.running = true
+    cli.run(args, done)
   }
 
   function loadDelivery() {
@@ -1493,26 +1476,7 @@ Panel {
     }
   }
 
-  Process {
-    id: cliProc
-    property string stdinArgs: ""
-    // Turning stdin off closes it after the one line.
-    onStarted: {
-      write(stdinArgs)
-      stdinArgs = ""
-      stdinEnabled = false
-    }
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var result = Model.splitCliOutput(text, Tr)
-        var done = root.cliDone
-        root.cliDone = null
-        if (done) done(result.code, result.text)
-        root.runNextCli()
-      }
-    }
-  }
+  CliQueue { id: cli }
 
   Process {
     id: tokenProc

@@ -1,0 +1,40 @@
+import QtQuick
+import Quickshell.Io
+import "Model.js" as Model
+
+// omabox CLI calls, one at a time and in order. Arguments go on stdin (--args-on-stdin), never argv, which every local
+// user can read: they carry feed URLs (private feeds hold tokens), source names, mute words and what the user reads.
+Process {
+  id: queue
+  property int seconds: Model.CLI_SECONDS
+  // { args, done(code, text) }; the first one is running.
+  property var jobs: []
+
+  function run(args, done) {
+    jobs = jobs.concat([{ args: args, done: done }])
+    next()
+  }
+
+  function next() {
+    if (running || jobs.length === 0) return
+    stdinEnabled = true
+    running = true
+  }
+
+  command: Model.bounded([Model.localPath(Qt.resolvedUrl("bin/omabox")), "--args-on-stdin"], Model.CLI_OUTPUT_BYTES, seconds)
+  // Turning stdin off closes it after the one line.
+  onStarted: {
+    write(JSON.stringify(jobs[0].args) + "\n")
+    stdinEnabled = false
+  }
+  stdout: StdioCollector {
+    waitForEnd: true
+    onStreamFinished: {
+      var result = Model.splitCliOutput(text, Tr)
+      var done = queue.jobs[0].done
+      queue.jobs = queue.jobs.slice(1)
+      done(result.code, result.text)
+      queue.next()
+    }
+  }
+}

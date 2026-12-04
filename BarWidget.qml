@@ -185,39 +185,18 @@ BarWidget {
     runWrite(["later", item.id, later ? "--on" : "--off"])
   }
 
-  // CLI writes for the posts the user reads, snoozes and saves, one at a time and in order, on the state owner. Their
-  // arguments go on stdin (--args-on-stdin): post ids in argv would tell every account what the user reads.
-  property var writeQueue: []
-
+  // CLI writes for the posts the user reads, snoozes and saves, in order, on the state owner.
   function runWrite(args) {
     if (!ownsState) {
       stateOwner.runWrite(args)
       return
     }
-    writeQueue = writeQueue.concat([args])
-    nextWrite()
+    writer.run(args, function() {})
   }
 
-  function nextWrite() {
-    if (writeProc.running || writeQueue.length === 0) return
-    writeProc.stdinArgs = JSON.stringify(writeQueue[0]) + "\n"
-    writeQueue = writeQueue.slice(1)
-    writeProc.stdinEnabled = true
-    writeProc.running = true
-  }
-
-  Process {
-    id: writeProc
-    property string stdinArgs: ""
-    command: Model.bounded([root.omaboxBin, "--args-on-stdin"], Model.SMALL_OUTPUT_BYTES, 120)
-    // Turning stdin off closes it after the one line.
-    onStarted: {
-      write(stdinArgs)
-      stdinArgs = ""
-      stdinEnabled = false
-    }
-    stdout: StdioCollector { waitForEnd: true }
-    onExited: Qt.callLater(root.nextWrite)
+  CliQueue {
+    id: writer
+    seconds: 120
   }
 
   function markAllRead() {
