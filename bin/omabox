@@ -4090,8 +4090,11 @@ def rsshub_session(needed=True, run=subprocess.run, wait=wait_for_rsshub, check=
         remove_old_rsshub(run, runtime)
         remove_stale_rsshub(run)
         # a new start would overwrite the only record of a container that still holds the X token
-        if os.path.lexists(rsshub_marker()):
-            raise RuntimeError("an earlier RSSHub container could not be removed, so no new one was started")
+        old = runtime / RSSHUB_MARKER
+        left = rsshub_marker() if os.path.lexists(rsshub_marker()) else old if read_old_rsshub_marker(old) else None
+        if left:
+            raise RuntimeError("an earlier RSSHub container may still be up, so no new one was started; once it is "
+                               f"gone, delete {home_relative(left)}")
         with rsshub_container(run, wait, token_path, engine, runtime, check):
             yield
 
@@ -4205,12 +4208,12 @@ def remove_container(run, record, graceful=False):
 
 
 def remove_stale_rsshub(run):
-    """Under the RSSHub lock: removes what the marker records. A marker without a record, or for an engine no
-    longer installed, only goes itself; one an older release left is remove_old_rsshub's."""
+    """Under the RSSHub lock: removes what the marker records. A marker without a record only goes itself; one an
+    older release left is remove_old_rsshub's. An engine no longer installed proves nothing gone: its marker stays."""
     record = read_rsshub_marker()
     if record is None:
         return
-    if record and shutil.which(record["engine"]):
+    if record:
         remove_container(run, record)
     elif read_old_rsshub_marker(rsshub_marker()) is None:
         rsshub_marker().unlink(missing_ok=True)
@@ -4274,17 +4277,16 @@ def remove_old_rsshub(run, runtime):
         if old is None:
             continue
         engine, written = old
-        if shutil.which(engine):
-            cid = old_rsshub_container(run, engine, written)
-            if cid is None:
+        cid = old_rsshub_container(run, engine, written)
+        if cid is None:
+            continue
+        if cid:
+            try:
+                removed = run([engine, "rm", "-f", "--", cid], capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.SubprocessError):
                 continue
-            if cid:
-                try:
-                    removed = run([engine, "rm", "-f", "--", cid], capture_output=True, text=True, timeout=60)
-                except (OSError, subprocess.SubprocessError):
-                    continue
-                if removed.returncode != 0 and not re.search(r"no such container", removed.stderr or "", re.I):
-                    continue
+            if removed.returncode != 0 and not re.search(r"no such container", removed.stderr or "", re.I):
+                continue
         path.unlink(missing_ok=True)
 
 

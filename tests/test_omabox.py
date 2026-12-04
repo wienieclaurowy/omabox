@@ -3315,6 +3315,30 @@ class RsshubTest(unittest.TestCase):
         self.assertEqual(engine.containers, {})
         self.assertFalse(os.path.lexists(omabox.rsshub_marker()))
 
+    def test_no_start_while_the_engine_of_an_earlier_container_is_missing(self):
+        podman = FakeEngine()
+
+        def run(argv, **kwargs):
+            if argv[0] == "docker":
+                raise FileNotFoundError("docker")
+            return podman(argv, **kwargs)
+
+        run.calls = podman.calls
+        plants = (lambda: omabox.write_rsshub_marker({"engine": "docker", "label": "7" * 32}),
+                  lambda: self.leave_an_old_container(FakeEngine("docker")),
+                  lambda: self.leave_an_old_container(FakeEngine("docker"), omabox.private_dir(self.state.parent)))
+        with mock.patch.object(omabox.shutil, "which", lambda tool: "/usr/bin/podman" if tool == "podman" else None):
+            for plant in plants:
+                plant()
+                omabox.stop_stale_rsshub(run)
+                with self.assertRaisesRegex(RuntimeError, omabox.RSSHUB_MARKER):
+                    self.run_session(engine=run)
+                self.assertNotIn("run", [argv[1] for argv in podman.calls])
+                for folder in (self.runtime, self.state.parent):
+                    (folder / omabox.RSSHUB_MARKER).unlink(missing_ok=True)
+            self.run_session(engine=run)
+        self.assertIn("run", [argv[1] for argv in podman.calls])
+
     def test_an_older_release_marker_in_the_state_folder_outlasts_a_silent_engine(self):
         marker, _ = self.leave_an_old_container(FakeEngine("docker"), omabox.private_dir(self.state.parent))
         with mock.patch.object(omabox.shutil, "which", lambda tool: f"/usr/bin/{tool}"):
