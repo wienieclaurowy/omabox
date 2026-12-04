@@ -226,12 +226,20 @@ Panel {
     var newest = newestDue && cursor === 0
     newestDue = false
     keepPlace(notificationList, noteRows, ["file"])
-    if (newest && !reading) root.cursor = 0
+    if (!newest || reading || cursor === 0) return
+    root.cursor = 0
+    cursorJumped.restart()
   }
   onSourcesChanged: keepPlace(sourceList, sources, ["url", "name"])
 
   // Opening Notifications first shows the list of the last visit: an unmoved cursor goes to the newest row of the next.
   property bool newestDue: false
+
+  // Runs just after that jump: a key or click now was meant for the row seen before it.
+  Timer {
+    id: cursorJumped
+    interval: 300
+  }
 
   // A new JS array as model resets a ListView to its top, and the rows change on every read mark, snooze and file
   // write. Models are set here instead; the cursor and the rows that were on screen go back to the same place.
@@ -866,6 +874,7 @@ Panel {
   }
 
   function forgetNotification(index) {
+    if (cursorJumped.running) return
     var row = index >= 0 && index < noteRows.length ? noteRows[index] : null
     if (!row || !row.file) return
     root.notifications = notifications.filter(function(other) { return other.file !== row.file })
@@ -873,6 +882,7 @@ Panel {
   }
 
   function runNotificationAction(index) {
+    if (cursorJumped.running) return
     var row = index >= 0 && index < noteRows.length ? noteRows[index] : null
     // The strip can show "Looking…" or hide behind an overlay while root.message holds the prompt.
     var shown = messageStrip.visible ? messageStrip.text : ""
