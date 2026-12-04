@@ -6595,15 +6595,15 @@ def session_alive(group):
     return False
 
 
-def started_window(process, grace_end, windows, before):
-    """Address of the window the started process opened, or None so far. Any app can open one meanwhile: a window
-    outside its session counts only once it handed over to a running copy (exit 0) or past grace_end."""
+def started_window(process, windows, before, any_app):
+    """Address of the window the started process opened, or None so far. Another app can open one meanwhile, so a
+    window outside its session counts only with any_app: a running copy or a sandbox may have opened it."""
     new = {address: pid for address, pid in (windows() or {}).items() if address not in before}
     for address, pid in new.items():
         with contextlib.suppress(OSError):
             if os.getsid(pid) == process.pid:
                 return address
-    return next(iter(new), None) if exit_status(process) == 0 or time.monotonic() > grace_end else None
+    return next(iter(new), None) if any_app else None
 
 
 def cmd_view(args, windows=None, run=subprocess.Popen):
@@ -6634,7 +6634,8 @@ def cmd_view(args, windows=None, run=subprocess.Popen):
             if time.monotonic() > started + 10 or (exit_status(viewer) not in (None, 0)):
                 sys.exit(f"{argv[0]} opened no window")
             time.sleep(0.2)
-            window = started_window(viewer, started + 3, windows, before)
+            window = started_window(viewer, windows, before,
+                                    exit_status(viewer) == 0 or time.monotonic() > started + 3)
         while window in (windows() or {}):
             # remove_old_views goes by age
             with contextlib.suppress(OSError):
@@ -6928,9 +6929,10 @@ def cmd_play(args, run=subprocess.Popen, windows=window_addresses, poll_every=0.
         started = time.monotonic()
         window = None
         while before is not None:
-            # mpv keeps to its session and can need longer than 3 seconds for a first frame
-            window = started_window(player, float("inf") if ipc else started + 3, windows, before)
-            if window:
+            # mpv (ipc) opens its own window, after many seconds or, for sound alone, never
+            ended = exit_status(player) == 0
+            window = started_window(player, windows, before, not ipc and (ended or time.monotonic() > started + 3))
+            if window or ipc and ended:
                 break
             # exit 0 before a window is a single-instance player handing the videos to its running copy
             if exit_status(player) not in (None, 0):

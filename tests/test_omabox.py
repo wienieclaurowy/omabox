@@ -4558,18 +4558,17 @@ class ViewerTest(unittest.TestCase):
         self.looks = len(looks)
         return launched, out.getvalue()
 
-    def test_another_apps_window_is_never_taken_for_a_slow_mpvs(self):
-        def slow(urls, start, ipc):
-            return ["sleep", "20", f"--input-ipc-client=fd://{ipc}"]
-
+    def test_another_apps_window_is_never_taken_for_mpvs(self):
         def run(argv, **kwargs):
             return subprocess.Popen(argv[:2], **kwargs)
 
-        looks, focused = iter([{}]), []
-        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "opened no window"):
-            omabox.cmd_play(argparse.Namespace(urls=self.URLS, start=0), run, lambda: next(looks, {"0xb": os.getpid()}),
-                            wait_seconds=4, relay=lambda urls: urls, focus=focused.append, players=slow)
-        self.assertEqual(focused, [])
+        for seconds, end in (("20", self.assertRaisesRegex(SystemExit, "opened no window")), ("0", contextlib.nullcontext())):
+            looks, focused = iter([{}]), []
+            with self.subTest(seconds), contextlib.redirect_stdout(io.StringIO()), end:
+                omabox.cmd_play(argparse.Namespace(urls=self.URLS, start=0), run, lambda looks=looks: next(looks, {"0xb": os.getpid()}),
+                                wait_seconds=4, relay=lambda urls: urls, focus=focused.append,
+                                players=lambda urls, start, ipc, seconds=seconds: ["sleep", seconds, f"--input-ipc-client=fd://{ipc}"])
+            self.assertEqual(focused, [])
 
     def test_play_starts_the_player_on_the_relay_at_the_clicked_video_and_waits_for_it(self):
         launched, out = self.play(self.URLS, start=1, window_after=3)
