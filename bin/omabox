@@ -6502,13 +6502,49 @@ RANGE_RE = re.compile(r"bytes=(\d{1,15})-(\d{0,15})")
 CONTENT_RANGE_RE = re.compile(r"bytes (\d{1,15})-\d{1,15}/(?:\d{1,15}|\*)")
 
 
+# a player holds one or two connections, a few more for a moment while seeking
+RELAY_CONNECTIONS = 16
+# a program's whole request, request line to last header
+RELAY_REQUEST_SECONDS = 10
+
+
+class RelayServer(http.server.ThreadingHTTPServer):
+    """Decides before a connection gets a thread. Only this account's programs are served: a player other than mpv
+    gets the address, token and all, in its argv."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.slots = threading.BoundedSemaphore(RELAY_CONNECTIONS)
+
+    # not verify_request: an exception there ends serve_forever
+    def process_request(self, request, client_address):
+        if peer_uid(request) != os.getuid() or not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 class VideoRelay(http.server.BaseHTTPRequestHandler):
     """Serves each video of a post on loopback, fetched through PUBLIC_OPENER: whichever player plays it never
     dials a feed-supplied address itself, so a feed cannot point it at the LAN. Range passes through for seeking.
     Only single media files pass, never a playlist naming other addresses: by type, and by the first bytes this relay
     itself passes from the file's start, never by what the server says the bytes are. A request from the middle of a
-    file is served once its start has passed here. Only this account's programs are served: a player other than mpv
-    gets the address, token and all, in its argv."""
+    file is served once its start has passed here."""
+
+    def setup(self):
+        super().setup()
+        self.rfile.close()
+        self.rfile = io.BufferedReader(DeadlineSocketIO(self.connection, Deadline(RELAY_REQUEST_SECONDS), None))
 
     def do_GET(self):
         self.relay(body=True)
@@ -6517,9 +6553,8 @@ class VideoRelay(http.server.BaseHTTPRequestHandler):
         self.relay(body=False)
 
     def relay(self, body):
-        if peer_uid(self.connection) != os.getuid():
-            self.send_error(403)
-            return
+        # a paused player stops reading for as long as it likes
+        self.connection.settimeout(None)
         url = self.server.videos.get(self.path)
         if url is None:
             self.send_error(404)
@@ -6583,7 +6618,7 @@ class VideoRelay(http.server.BaseHTTPRequestHandler):
 
 def start_relay(urls, opener=PUBLIC_OPENER):
     """The loopback address of each video, served by a VideoRelay that lives as long as this process."""
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), VideoRelay)
+    server = RelayServer(("127.0.0.1", 0), VideoRelay)
     token = secrets.token_urlsafe(16)
     suffixes = [Path(urllib.parse.urlparse(url).path).suffix.lower() for url in urls]
     paths = [f"/{token}/{index}{suffix if suffix in MEDIA_SUFFIXES else ''}" for index, suffix in enumerate(suffixes)]

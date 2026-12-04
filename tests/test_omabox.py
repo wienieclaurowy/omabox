@@ -4820,9 +4820,41 @@ class ViewerTest(unittest.TestCase):
         local = omabox.start_relay([self.upstream(b"\x00\x00\x00\x18ftypisom" + bytes(400)) + "/v.mp4"], opener=plain)
         self.assertEqual(self.fetch(local[0])[0], 200)
         other = os.getuid() + 4242
-        with mock.patch.object(omabox.os, "getuid", lambda: other):
-            self.assertEqual(self.fetch(local[0])[0], 403)
-            self.assertEqual(self.fetch(local[0], {"Range": "bytes=40-"})[0], 403)
+        with mock.patch.object(omabox.os, "getuid", lambda: other), \
+                mock.patch.object(omabox.RelayServer, "process_request_thread", lambda *a: self.fail("got a thread")):
+            for headers in ({}, {"Range": "bytes=40-"}):
+                with self.assertRaises(ConnectionError):
+                    self.fetch(local[0], headers)
+
+    def test_relay_drops_unfinished_requests_and_caps_connections(self):
+        plain = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with mock.patch.object(omabox, "RELAY_CONNECTIONS", 3):
+            local = omabox.start_relay([self.upstream(b"\x00\x00\x00\x18ftypisom" + bytes(400)) + "/v.mp4"], opener=plain)
+        address = ("127.0.0.1", urllib.parse.urlparse(local[0]).port)
+        with mock.patch.object(omabox, "RELAY_REQUEST_SECONDS", 1):
+            held = [socket.create_connection(address, timeout=5) for _ in range(3)]
+            for sock in held:
+                self.addCleanup(sock.close)
+                sock.sendall(b"GET / HTTP/1.0\r\n")
+            with self.assertRaises(ConnectionError):
+                self.fetch(local[0])
+            # a byte now and then must not buy more time
+            started = time.monotonic()
+            with self.assertRaises(ConnectionError):
+                while time.monotonic() - started < 4:
+                    held[0].sendall(b"X")
+                    time.sleep(0.2)
+            for sock in held[1:]:
+                self.assertEqual(sock.recv(1), b"")
+            self.assertEqual(self.fetch(local[0])[0], 200)
+
+    def test_relay_waits_for_a_paused_player(self):
+        plain = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        body = b"\x00\x00\x00\x18ftypisom" + bytes(30_000_000)
+        local = omabox.start_relay([self.upstream(body) + "/v.mp4"], opener=plain)
+        with mock.patch.object(omabox, "RELAY_REQUEST_SECONDS", 0.5), plain.open(local[0], timeout=5) as response:
+            time.sleep(1)
+            self.assertEqual(len(response.read()), len(body))
 
     def test_relay_refuses_videos_on_the_lan(self):
         local = omabox.start_relay([self.upstream(b"secret") + "/v.mp4"])
