@@ -5706,6 +5706,18 @@ class FetchLockTest(unittest.TestCase):
             self.assertEqual(self.requests, requests)
             self.assertNotIn("Tides", omabox.load_state()["errors"])
 
+    def test_a_source_whose_settings_change_midway_is_gathered_with_the_new_ones(self):
+        tides = {"name": "Tides", "url": self.url, "cadence": "daily"}
+        omabox.save_sources([{**tides, "lan": True, "full_text": True}])
+        self.during = lambda: omabox.save_sources([tides])
+        lans, real_opener = [], omabox.feed_opener
+        with mock.patch.object(omabox, "feed_opener", lambda url, lan=False: lans.append(lan) or real_opener(url, lan)), \
+                mock.patch.object(omabox.PUBLIC_OPENER, "open") as article:
+            self.fetch()
+        self.assertEqual(lans, [True, False])
+        article.assert_not_called()
+        self.assertEqual(len(omabox.load_state()["items"]), 2)
+
     def tick(self):
         loads, versions = [], []
         real_load, real_version = omabox.load_state, omabox.installed_version

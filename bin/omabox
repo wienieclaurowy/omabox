@@ -4688,6 +4688,20 @@ def gather_source(snapshot, source, stamp, get=download_feed, extract=fetch_arti
         return Gathered(name, url, stamp, error=fetch_error(error, url))
 
 
+def gather_current(snapshot, stamp, current, *get):
+    """gather_source for the source current() returns, started over when any of its settings changes midway, so no
+    request runs on an earlier LAN or full-text choice. None once current() has no source."""
+    source = current()
+    while source:
+        with only_while(lambda source=source: current() == source):
+            result = gather_source(snapshot, source, stamp, *get)
+        latest = current()
+        if latest == source:
+            return result
+        source = latest
+    return None
+
+
 def gather_feed(snapshot, source, stamp, get, extract):
     name, url = source["name"], source["url"]
     x_feed = needs_rsshub(url) and "/twitter/" in url
@@ -5001,14 +5015,8 @@ def run_fetch(args, snapshot=None):
 
     def gather(snapshot, source, stamp):
         # minutes can pass before a source's turn: the network, RSSHub's start and the sources before it
-        current = still_due(source)
-        if current:
-            with only_while(lambda: still_due(source)):
-                result = gather_source(snapshot, current, stamp)
-        # one changed midway was refused its other requests, so its posts may lack pictures
-        if not current or not still_due(source):
-            result = Gathered(source["name"], source["url"], stamp, store=lambda state: 0)
-        return store(result)
+        result = gather_current(snapshot, stamp, lambda: still_due(source))
+        return store(result or Gathered(source["name"], source["url"], stamp, store=lambda state: 0))
 
     for source in due:
         if not needs_rsshub(source["url"]):
@@ -5135,13 +5143,13 @@ def cmd_add(args):
     if args.cadence != "paused":
         def wanted():
             current = listed(name, source["url"])
-            return current and current["cadence"] != "paused"
+            return current if current and current["cadence"] != "paused" else None
 
-        with rsshub_session(needs_rsshub(source["url"])), only_while(wanted):
-            result = gather_source(load_state(), source, now_iso(), get=discovered_or_download)
+        with rsshub_session(needs_rsshub(source["url"])):
+            result = gather_current(load_state(), now_iso(), wanted, discovered_or_download)
         with locked():
             state = load_state()
-            if wanted():
+            if result and wanted():
                 result(state)
                 save_state(state)
 
