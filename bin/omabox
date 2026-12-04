@@ -4138,6 +4138,7 @@ def rsshub_up(timeout=2):
 def wait_for_rsshub(seconds=90):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
+        check_wanted()
         if rsshub_up():
             return
         time.sleep(1)

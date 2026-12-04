@@ -5894,6 +5894,10 @@ class FetchLockTest(unittest.TestCase):
                 omabox.only_while(lambda: not gone), self.assertRaisesRegex(TimeoutError, "removed, paused or changed"):
             omabox.connect_private(("127.0.0.1", 443), timeout=1)
 
+    def test_a_start_nothing_waits_for_any_more_ends_at_once(self):
+        with omabox.only_while(lambda: False), self.assertRaisesRegex(TimeoutError, "removed, paused or changed"):
+            omabox.wait_for_rsshub()
+
     def test_a_refusal_lasts_even_when_the_source_is_wanted_again(self):
         answers = iter([True, False, True])
         with omabox.only_while(lambda: next(answers)) as wanted:
