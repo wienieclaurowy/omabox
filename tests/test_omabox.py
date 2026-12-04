@@ -924,7 +924,7 @@ class SourcesFileTest(unittest.TestCase):
 
     def test_broken_toml_and_wrong_types_are_value_errors(self):
         path = Path(tempfile.mkdtemp()) / "sources.toml"
-        for text in ('[[source]\nname = "x"\n', '[[source]]\nname = "x"\nurl = 1\n', 'source = "x"\n'):
+        for text in ('', '[[source]\nname = "x"\n', '[[source]]\nname = "x"\nurl = 1\n', 'source = "x"\n'):
             path.write_text(text)
             with self.assertRaises(ValueError):
                 omabox.load_sources(path)
@@ -2721,6 +2721,21 @@ class NotificationArchiveTest(unittest.TestCase):
         omabox.archive_notifications()
         self.assertEqual(omabox.note_rows(), [])
         self.assertEqual([p.name for p in archive.iterdir()], [omabox.NOTE_CLEARED])
+
+    def test_a_copy_cut_short_is_made_again_and_leaves_nothing(self):
+        popup, archive = self.store_dirs()
+        ts = int(time.time()) + 0.25
+        (popup / "history.json").write_text(json.dumps([self.store_row(ts, 1, "one")]))
+
+        def killed(path, data):
+            path.write_bytes(data[:9])
+            raise KeyboardInterrupt
+
+        with mock.patch.object(omabox, "write_private", killed), self.assertRaises(KeyboardInterrupt):
+            omabox.archive_notifications()
+        self.assertEqual(omabox.archive_notifications(), 1)
+        (copy,) = archive.iterdir()
+        self.assertEqual(json.loads(copy.read_bytes())["summary"], "one")
 
     def test_clearing_the_shown_list_keeps_what_arrived_since(self):
         popup, _ = self.store_dirs()
