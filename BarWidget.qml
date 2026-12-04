@@ -357,7 +357,7 @@ BarWidget {
     preload: false
     watchChanges: true
     printErrors: false
-    onFileChanged: root.archiveNotifications()
+    onFileChanged: root.historyChanged()
   }
 
   FileView {
@@ -365,7 +365,12 @@ BarWidget {
     preload: false
     watchChanges: true
     printErrors: false
-    onFileChanged: root.archiveNotifications()
+    onFileChanged: root.historyChanged()
+  }
+
+  function historyChanged() {
+    archiveNotifications()
+    if (opened) panelLoader.item.historyChanged()
   }
 
   function archiveNotifications() {

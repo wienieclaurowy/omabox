@@ -59,6 +59,8 @@ Panel {
   // Feed item id whose snooze picker is open (row or reader header), "" when closed.
   property string snoozePickerId: ""
   property bool catchupOpen: false
+  // The rows Clear or the mark-read picker asks about: one that arrives meanwhile was never seen and is left alone.
+  property var askedRows: []
   // Index into muteRules of the rule Tab put in the mute field for editing, -1 when the field adds a new one.
   property int mutePick: -1
   property date now: new Date()
@@ -163,8 +165,8 @@ Panel {
   readonly property var commentFaces: ({ avatar: Style.space(30), gap: Style.space(10), pad: Style.space(8), mini: Style.space(22) })
   readonly property string clearQuestion: {
     if (view === "notifications")
-      return Tr.tn("notifications.clearQuestion", notifications.length).arg(Tr.formatNumber(notifications.length))
-    var count = Model.clearableIds(items).length
+      return Tr.tn("notifications.clearQuestion", askedRows.length).arg(Tr.formatNumber(askedRows.length))
+    var count = Model.clearableIds(askedRows).length
     return Tr.tn("feed.clearQuestion", count).arg(Tr.formatNumber(count))
   }
   readonly property var currentSource: view === "sources" && cursor < sources.length ? sources[cursor] : null
@@ -468,6 +470,7 @@ Panel {
   function openCatchup() {
     if (view !== "feed" || reading || !hostWidget) return
     closeSnooze()
+    root.askedRows = items
     root.catchupOpen = true
   }
 
@@ -478,7 +481,7 @@ Panel {
   // Marks what the list shows: the source filter, read-later filter and search all narrow it.
   function catchUp(choice) {
     closeCatchup()
-    var ids = Model.catchupIds(root.items, choice, new Date())
+    var ids = Model.catchupIds(root.askedRows, choice, new Date())
     if (ids.length > 0) hostWidget.markRead(ids)
     note(Tr.tn("feed.markedRead", ids.length).arg(Tr.formatNumber(ids.length)))
   }
@@ -780,6 +783,12 @@ Panel {
     }
   }
 
+  // A notification came or went while the panel is open.
+  function historyChanged() {
+    if (historyProc.running) historyDue = true
+    else refreshNotifications()
+  }
+
   function removeNotifications(args) {
     noteRemovals += 1
     if (historyProc.running) historyDue = true
@@ -806,6 +815,7 @@ Panel {
     else if (view === "notifications" && notifications.length === 0) note(Tr.t("notifications.nothingToClear"))
     else if (view === "feed" || view === "notifications") {
       closePickers()
+      root.askedRows = view === "feed" ? items : notifications
       root.mode = "confirm-clear"
     }
   }
@@ -818,7 +828,7 @@ Panel {
       clearNotifications()
       return
     }
-    var ids = Model.clearableIds(items)
+    var ids = Model.clearableIds(askedRows)
     if (ids.length === 0) return
     hostWidget.override(ids, { read: true, cleared: true })
     runCli(["clear-read", "--"].concat(ids), function() {})
@@ -827,10 +837,10 @@ Panel {
   }
 
   function clearNotifications() {
-    var files = notifications.map(function(row) { return row.file })
-    root.notifications = []
-    Quickshell.execDetached(["omarchy-shell", "notifications", "clear"])
-    removeNotifications(["clear-notifications", "--"].concat(files))
+    var files = askedRows.map(function(row) { return row.file })
+    root.notifications = notifications.filter(function(row) { return files.indexOf(row.file) < 0 })
+    Quickshell.execDetached(["omarchy-shell", "notifications", "dismissAll"])
+    removeNotifications(["forget-notification", "--"].concat(files))
     refreshNotifications()
   }
 
@@ -869,7 +879,7 @@ Panel {
 
   // ---- omabox CLI: the one writer of sources.toml and items.json.
   function runCli(args, done) {
-    cli.run(args, done)
+    (/-notifications?$/.test(args[0]) ? noteCli : cli).run(args, done)
   }
 
   function loadDelivery() {
@@ -1496,6 +1506,12 @@ Panel {
 
   CliQueue { id: cli }
 
+  // The notification list is not read again before a removal is done, so none waits behind a lookup or article fetch.
+  CliQueue {
+    id: noteCli
+    seconds: 120
+  }
+
   Process {
     id: tokenProc
     command: Model.bounded([root.omaboxBin, "x-token", "--set"], Model.SMALL_OUTPUT_BYTES, 60)
@@ -1930,7 +1946,7 @@ Panel {
             visible: root.catchupOpen
             width: parent.width
             anchors.verticalCenter: parent.verticalCenter
-            choices: root.catchupOpen ? Model.catchupChoices(root.items, root.now, Tr) : []
+            choices: root.catchupOpen ? Model.catchupChoices(root.askedRows, root.now, Tr) : []
             foreground: root.fg
             dim: root.faint
             fontFamily: root.fontFamily
