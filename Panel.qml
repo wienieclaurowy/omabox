@@ -831,7 +831,7 @@ Panel {
     var ids = Model.clearableIds(askedRows)
     if (ids.length === 0) return
     hostWidget.override(ids, { read: true, cleared: true })
-    runCli(["clear-read", "--"].concat(ids), function() {})
+    hostWidget.runWrite(["clear-read", "--"].concat(ids))
     root.cursor = 0
     note(Tr.tn("feed.cleared", ids.length).arg(Tr.formatNumber(ids.length)))
   }
@@ -1396,7 +1396,11 @@ Panel {
     text: "The quick brown fox jumps over the lazy dog while Omarchy ships a release."
   }
 
+  // A new message gets its full time.
+  onMessageChanged: if (messageTimer.running) messageTimer.restart()
+
   Timer {
+    id: messageTimer
     interval: 4000
     running: root.message !== "" && !root.busy && root.articleLoadingId === "" && root.view !== "sources"
     onTriggered: root.message = ""

@@ -92,33 +92,33 @@ BarWidget {
     return "opened"
   }
 
-  function toggleView(view) {
-    var copies = peers()
-    for (var i = 0; i < copies.length; i++) {
-      var panel = copies[i] && copies[i].panelItem ? copies[i].panelItem() : null
-      if (panel && panel.opened) {
-        if (panel.view === view) panel.close()
-        else panel.showView(view)
-        return panel.opened ? "switched" : "closed"
-      }
-    }
-    return requestOpen(copies, view, -1, "")
-  }
-
   function panelItem() { return panelLoader.item }
 
-  function readPost(index, view) {
+  // The open panel, on whichever monitor; null when none is.
+  function openPanel() {
     var copies = peers()
     for (var i = 0; i < copies.length; i++) {
       var panel = copies[i] && copies[i].panelItem ? copies[i].panelItem() : null
-      if (panel && panel.opened) {
-        panel.showView(view)
-        if (view === "notifications") panel.pendingRead = index
-        else panel.openReader(index)
-        return "reading"
-      }
+      if (panel && panel.opened) return panel
     }
-    return requestOpen(copies, view, index, "")
+    return null
+  }
+
+  function toggleView(view) {
+    var panel = openPanel()
+    if (!panel) return requestOpen(peers(), view, -1, "")
+    if (panel.view === view) panel.close()
+    else panel.showView(view)
+    return panel.opened ? "switched" : "closed"
+  }
+
+  function readPost(index, view) {
+    var panel = openPanel()
+    if (!panel) return requestOpen(peers(), view, index, "")
+    panel.showView(view)
+    if (view === "notifications") panel.pendingRead = index
+    else panel.openReader(index)
+    return "reading"
   }
 
   // Snoozed posts are left out of items, so opening one by id wakes it first.
@@ -133,23 +133,16 @@ BarWidget {
       for (var c = 0; c < copies.length; c++) if (copies[c]) copies[c].override([id], { snoozed_until: "" })
       runWrite(["unsnooze", id])
     }
-    for (var i = 0; i < copies.length; i++) {
-      var panel = copies[i] && copies[i].panelItem ? copies[i].panelItem() : null
-      if (panel && panel.opened) return panel.openPostById(id) ? "reading" : "no post " + id
-    }
+    var panel = openPanel()
+    if (panel) return panel.openPostById(id) ? "reading" : "no post " + id
     return requestOpen(copies, "feed", -1, id)
   }
 
   function pickPost(query) {
-    var copies = peers()
-    for (var i = 0; i < copies.length; i++) {
-      var panel = copies[i] && copies[i].panelItem ? copies[i].panelItem() : null
-      if (panel && panel.opened) {
-        panel.pickSearch(query)
-        return "searching"
-      }
-    }
-    return requestOpen(copies, "feed", -1, "", query)
+    var panel = openPanel()
+    if (!panel) return requestOpen(peers(), "feed", -1, "", query)
+    panel.pickSearch(query)
+    return "searching"
   }
 
   function override(ids, fields) {
@@ -185,13 +178,20 @@ BarWidget {
     runWrite(["later", item.id, later ? "--on" : "--off"])
   }
 
-  // CLI writes for the posts the user reads, snoozes and saves, in order, on the state owner.
+  // CLI writes for the posts the user reads, snoozes, saves and clears, in order, on the state owner.
   function runWrite(args) {
     if (!ownsState) {
       stateOwner.runWrite(args)
       return
     }
-    writer.run(args, function() {})
+    writer.run(args, function(code, text) {
+      var panel = code === 0 ? null : openPanel()
+      if (panel) {
+        panel.messageError = true
+        panel.message = text || "exit " + code
+      }
+      readState()
+    })
   }
 
   CliQueue {
@@ -273,23 +273,15 @@ BarWidget {
 
     // Switches the post open in the reader between its full article (fetched on first use) and its feed version.
     function article(): string {
-      var copies = root.peers()
-      for (var i = 0; i < copies.length; i++) {
-        var panel = copies[i] && copies[i].panelItem ? copies[i].panelItem() : null
-        if (panel && panel.opened) return panel.toggleArticle()
-      }
-      return "closed"
+      var panel = root.openPanel()
+      return panel ? panel.toggleArticle() : "closed"
     }
 
     // Replies under the X post open in the reader: "refresh" fetches them again, anything else reports their state
     // (shown, loading, waiting, failed, unavailable).
     function replies(mode: string): string {
-      var copies = root.peers()
-      for (var i = 0; i < copies.length; i++) {
-        var panel = copies[i] && copies[i].panelItem ? copies[i].panelItem() : null
-        if (panel && panel.opened) return mode === "refresh" ? panel.refreshReplies() : panel.repliesState()
-      }
-      return "closed"
+      var panel = root.openPanel()
+      return !panel ? "closed" : mode === "refresh" ? panel.refreshReplies() : panel.repliesState()
     }
   }
 
@@ -442,8 +434,9 @@ BarWidget {
   onReadsStateChanged: if (readsState) readState()
   property bool stateStale: false
 
+  // The file lacks what queued writes will change: it is read after the last one, which also undoes a failed one.
   function readState() {
-    if (!readsState) return
+    if (!readsState || writer.jobs.length > 0) return
     if (stateReader.running) stateStale = true
     else stateReader.running = true
   }
@@ -458,7 +451,7 @@ BarWidget {
         // too large or too slow keeps the posts shown; a missing file is an empty feed
         if (result.code === 0) {
           root.ownState = Model.parseState(result.text)
-          root.ownOverrides = ({})
+          if (writer.jobs.length === 0 && !root.stateStale) root.ownOverrides = ({})
         } else if (!result.overflow && result.code !== 124 && result.code !== 137) {
           root.ownState = Model.parseState("")
         }
