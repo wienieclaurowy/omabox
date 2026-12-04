@@ -5767,6 +5767,70 @@ class ModelJsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class HistoryReadTest(unittest.TestCase):
+    @unittest.skipUnless(QMLTESTRUNNER, "needs qmltestrunner (qt6-declarative)")
+    def test_a_read_older_than_a_clear_is_dropped(self):
+        # The panel itself cannot load here (qs.Commons), so its history code runs against a stand-in process and CLI.
+        root = BIN.parent.parent
+        panel = (root / "Panel.qml").read_text()
+        code = re.search(r"  property int noteRemovals.*?(?=\n  function toggleDnd)", panel, re.S)[0]
+        finished = re.search(r"id: historyProc\n.*?onStreamFinished: (\{.*?\n      \})\n", panel, re.S)[1]
+        test = Path(tempfile.mkdtemp()) / "tst_history.qml"
+        self.addCleanup(shutil.rmtree, test.parent, True)
+        test.write_text(f"""import QtQuick
+import QtTest
+import "file://{root}/Model.js" as Model
+TestCase {{
+  id: root
+  property var notifications: []
+  property bool notificationsLoaded: false
+  property int pendingRead: -1
+  property string view: "notifications"
+  property string message: ""
+  property bool messageError: false
+  property var done: null
+  property var historyProc: QtObject {{ property bool running: false }}
+  property string old: '1-1.json\\t{{"summary": "Old"}}\\n::exit 0'
+  readonly property var tr: ({{ t: function(key) {{ return key }} }})
+  function runCli(args, callback) {{ done = callback }}
+{code}
+  function answer(text) {{
+    var Tr = tr
+    historyProc.running = false
+    {finished}
+  }}
+  function test_clear() {{
+    refreshNotifications()
+    answer(old)
+    compare(notifications.length, 1)
+    refreshNotifications()
+    removeNotifications(["clear-notifications"])
+    notifications = []
+    refreshNotifications()
+    answer(old)
+    compare(notifications.length, 0)
+    verify(!historyProc.running, "no read before the clear is done")
+    done(0, "")
+    verify(historyProc.running, "one read after the clear")
+    answer("::exit 0")
+    compare(notifications.length, 0)
+    refreshNotifications()
+    removeNotifications(["clear-notifications"])
+    done(1, "disk full")
+    answer(old)
+    compare(notifications.length, 0)
+    verify(historyProc.running, "the dropped read is repeated")
+    answer(old)
+    compare(notifications.length, 1)
+    compare(message, "disk full")
+  }}
+}}
+""")
+        result = subprocess.run([QMLTESTRUNNER, "-input", str(test)], env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 class QmlImportTest(unittest.TestCase):
     def test_theme_colours_use_the_qualified_import(self):
         # QtQuick 6.12 exports its own Color, which shadows the shell's: a bare Color.accent is undefined there.

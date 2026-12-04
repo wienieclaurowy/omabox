@@ -749,8 +749,31 @@ Panel {
     focusCatcher()
   }
 
+  // A history read that overlaps a clear or forget can still list the removed rows: none starts until those are done,
+  // and one already running is dropped and repeated.
+  property int noteRemovals: 0
+  property bool historyDue: false
+
   function refreshNotifications() {
-    if (!historyProc.running) historyProc.running = true
+    if (noteRemovals > 0) historyDue = true
+    else if (!historyProc.running) {
+      historyDue = false
+      historyProc.running = true
+    }
+  }
+
+  function removeNotifications(args) {
+    noteRemovals += 1
+    if (historyProc.running) historyDue = true
+    runCli(args, function(code, text) {
+      noteRemovals -= 1
+      if (code !== 0) {
+        root.messageError = true
+        root.message = text
+        historyDue = true
+      }
+      if (historyDue) refreshNotifications()
+    })
   }
 
   function toggleDnd() {
@@ -789,7 +812,8 @@ Panel {
     var files = notifications.map(function(row) { return row.file })
     root.notifications = []
     Quickshell.execDetached(["omarchy-shell", "notifications", "clear"])
-    runCli(["clear-notifications", "--"].concat(files), function() {})
+    removeNotifications(["clear-notifications", "--"].concat(files))
+    refreshNotifications()
   }
 
   function forgetNotification(index) {
@@ -797,7 +821,7 @@ Panel {
     if (!row || !row.file) return
     root.notifications = notifications.filter(function(other) { return other.file !== row.file })
     root.cursor = Math.min(root.cursor, Math.max(0, root.noteRows.length - 1))
-    runCli(["forget-notification", "--", row.file], function() {})
+    removeNotifications(["forget-notification", "--", row.file])
   }
 
   function runNotificationAction(index) {
@@ -1531,6 +1555,10 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        if (root.historyDue) {
+          root.refreshNotifications()
+          return
+        }
         var result = Model.splitCliOutput(text, Tr)
         if (result.code === 0) root.notifications = Model.parseHistory(result.text)
         root.notificationsLoaded = true
