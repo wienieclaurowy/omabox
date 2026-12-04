@@ -2710,6 +2710,32 @@ class NotificationArchiveTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in archive.iterdir()), [f"{stamp - 60000}-6.json", f"{stamp}-7.json"])
         self.assertEqual((archive / f"{stamp}-7.json").read_text(), rows[1].split("\t")[1])
 
+    def test_a_toast_between_omarchys_files_stays_cleared(self):
+        popup, archive = self.store_dirs()
+        ts = int(time.time()) + 0.25
+        shown, forgotten = f"{int(ts * 1000)}-1.json", f"{int(ts * 1000)}-2.json"
+        omabox.main(["forget-notification", forgotten])
+        # closing: already out of live.json, not yet in history.json
+        omabox.main(["clear-notifications", "--", shown])
+        (popup / "history.json").write_text(json.dumps([self.store_row(ts, 1, "one"), self.store_row(ts, 2, "two")]))
+        omabox.archive_notifications()
+        self.assertEqual(omabox.note_rows(), [])
+        self.assertEqual([p.name for p in archive.iterdir()], [omabox.NOTE_CLEARED])
+
+    def test_archiving_forgetting_and_clearing_wait_for_each_other(self):
+        _, archive = self.store_dirs()
+        args = mock.Mock(names=["1700000000000-1.json"], verbose=False)
+        for command in (omabox.cmd_archive_notifications, omabox.cmd_clear_notifications, omabox.cmd_forget_notification):
+            with self.subTest(command=command.__name__), open(archive.with_suffix(".lock"), "w") as held:
+                omabox.fcntl.flock(held, omabox.fcntl.LOCK_EX)
+                waiting = threading.Thread(target=command, args=(args,))
+                waiting.start()
+                waiting.join(0.3)
+                self.assertTrue(waiting.is_alive())
+                omabox.fcntl.flock(held, omabox.fcntl.LOCK_UN)
+                waiting.join(5)
+                self.assertFalse(waiting.is_alive())
+
     def test_an_omarchy_4_5_row_stays_hidden_once_forgotten_or_cleared(self):
         popup, archive = self.store_dirs()
         ts = int(time.time()) + 0.25

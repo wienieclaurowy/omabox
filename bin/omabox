@@ -3147,7 +3147,12 @@ def archive_notifications(history=None, archive=None, now=None, store=None):
     of each for NOTE_KEEP_DAYS days, except the ones a clear removed. A toast still on screen is copied once it
     closes: an app may update it until then."""
     history, archive = Path(history or NOTE_HISTORY_DIR), Path(archive or NOTE_ARCHIVE_DIR)
-    private_dir(archive)
+    # a clear between reading its list and the last copy would bring back what it removed
+    with locked(archive):
+        return copy_notifications(history, private_dir(archive), now, store)
+
+
+def copy_notifications(history, archive, now, store):
     copied = 0
     cleared = cleared_notes(archive)
     if history.is_dir():
@@ -6781,32 +6786,38 @@ def cmd_archive_notifications(args):
 
 
 def cmd_forget_notification(args):
-    for name in args.names:
-        if not NOTE_NAME_RE.match(name):
-            sys.exit(f"not a notification file name: {name}")
-        # the popup's file too: Omarchy would move it into history later and the next archive would copy it back
-        for folder in (NOTE_ARCHIVE_DIR, NOTE_HISTORY_DIR, NOTE_POPUP_DIR):
-            (folder / name).unlink(missing_ok=True)
-    # history.json is Omarchy's to write and it has no call to drop one row, so a forgotten row is only hidden
-    write_cleared(cleared_notes() | {name for name in args.names if name.isascii()}, NOTE_ARCHIVE_DIR)
+    with locked(NOTE_ARCHIVE_DIR):
+        for name in args.names:
+            if not NOTE_NAME_RE.match(name):
+                sys.exit(f"not a notification file name: {name}")
+            # the popup's file too: Omarchy would move it into history later and the next archive would copy it back
+            for folder in (NOTE_ARCHIVE_DIR, NOTE_HISTORY_DIR, NOTE_POPUP_DIR):
+                (folder / name).unlink(missing_ok=True)
+        # history.json is Omarchy's to write and it has no call to drop one row, so a forgotten row is only hidden
+        write_cleared(cleared_notes() | {name for name in args.names if name.isascii()}, NOTE_ARCHIVE_DIR)
 
 
-def remember_cleared(archive=None):
-    """Records the names Omarchy's history and popups hold now, so the next archive pass does not copy them back."""
-    names = set(store_notes(store_files()))
-    for folder in (NOTE_HISTORY_DIR, NOTE_POPUP_DIR):
+def remember_cleared(shown):
+    """Records the names the panel showed and those Omarchy's popups and history hold now, so the next archive pass
+    does not copy them back. Omarchy takes a closing toast out of live.json before history.json has it, so for a
+    moment neither holds it: the shown names and the earlier list stand in."""
+    names = cleared_notes() | set(shown)
+    # popups first: one that closes meanwhile is then found in the history
+    names.update(store_notes(reversed(store_files())))
+    for folder in (NOTE_POPUP_DIR, NOTE_HISTORY_DIR):
         with contextlib.suppress(OSError):
-            names.update(entry.name for entry in os.scandir(folder) if entry.name.isascii() and NOTE_NAME_RE.match(entry.name))
-    write_cleared(names, archive or NOTE_ARCHIVE_DIR)
+            names.update(entry.name for entry in os.scandir(folder))
+    write_cleared({name for name in names if name.isascii() and NOTE_NAME_RE.match(name)}, NOTE_ARCHIVE_DIR)
 
 
 def cmd_clear_notifications(args):
-    remember_cleared()
-    for folder in (NOTE_ARCHIVE_DIR, NOTE_POPUP_DIR):
-        if folder.is_dir():
-            for path in folder.iterdir():
-                if NOTE_NAME_RE.match(path.name):
-                    path.unlink(missing_ok=True)
+    with locked(NOTE_ARCHIVE_DIR):
+        remember_cleared(args.names)
+        for folder in (NOTE_ARCHIVE_DIR, NOTE_POPUP_DIR):
+            if folder.is_dir():
+                for path in folder.iterdir():
+                    if NOTE_NAME_RE.match(path.name):
+                        path.unlink(missing_ok=True)
 
 
 def directory_size(path):
@@ -7049,6 +7060,7 @@ def main(argv=None):
     forget.add_argument("names", nargs="+")
     forget.set_defaults(func=cmd_forget_notification)
     clear = sub.add_parser("clear-notifications", help="empty the notification archive")
+    clear.add_argument("names", nargs="*", help="file names the panel shows, kept cleared wherever Omarchy has them now")
     clear.set_defaults(func=cmd_clear_notifications)
     doctor = sub.add_parser("doctor", help="check delivery, sources, cache and tools")
     doctor.set_defaults(func=cmd_doctor)

@@ -786,9 +786,10 @@ Panel {
   }
 
   function clearNotifications() {
+    var files = notifications.map(function(row) { return row.file })
     root.notifications = []
     Quickshell.execDetached(["omarchy-shell", "notifications", "clear"])
-    runCli(["clear-notifications"], function() {})
+    runCli(["clear-notifications", "--"].concat(files), function() {})
   }
 
   function forgetNotification(index) {
