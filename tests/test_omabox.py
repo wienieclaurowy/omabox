@@ -5224,6 +5224,16 @@ class RepliesTest(unittest.TestCase):
     def picture(self, url, limit):
         return png(64, 48)
 
+    def test_a_source_removed_while_rsshub_starts_gets_no_replies_request(self):
+        @contextlib.contextmanager
+        def slow_start():
+            omabox.save_sources([])
+            yield
+
+        with self.assertRaisesRegex(ValueError, "the source was removed"):
+            omabox.load_replies("x", fetch=self.fetch, session=slow_start)
+        self.assertEqual(self.urls, [])
+
     def test_another_feeds_link_to_x_gets_no_replies_and_no_token(self):
         state = omabox.load_state()
         state["items"][1]["link"] = "https://x.com/rowanvale/status/100"
@@ -5628,6 +5638,39 @@ class FetchLockTest(unittest.TestCase):
         state = omabox.load_state()
         self.assertEqual([item["source"] for item in state["items"]], ["Late"])
         self.assertNotIn("Tides", state["fetched"])
+
+    def test_a_source_changed_before_its_turn_is_not_contacted(self):
+        tides = {"name": "Tides", "url": self.url, "cadence": "daily"}
+        x_source = {"name": "Rowan", "url": f"{omabox.RSSHUB_BASE}/twitter/user/rowanvale", "cadence": "daily"}
+        for change in ([], [{**tides, "url": self.url + "?new"}], [{**tides, "cadence": "paused"}]):
+            with self.subTest(change):
+                omabox.save_sources([tides, x_source])
+                with mock.patch.object(omabox, "wait_for_network", lambda hosts: omabox.save_sources(change) or True), \
+                        mock.patch.object(omabox, "rsshub_session", side_effect=AssertionError) as session:
+                    self.fetch()
+                self.assertEqual(self.requests, 0)
+                session.assert_not_called()
+                self.assertEqual(omabox.load_state()["fetched"], {})
+
+        omabox.save_sources([tides, {**tides, "name": "Ferries", "url": self.url + "?ferries"}])
+        self.during = lambda: omabox.save_sources([tides])
+        self.fetch()
+        self.assertEqual(self.requests, 1)
+
+        @contextlib.contextmanager
+        def slow_start(*args):
+            omabox.save_sources([])
+            yield args
+
+        omabox.save_sources([x_source])
+        with mock.patch.object(omabox, "wait_for_network", lambda hosts: True), \
+                mock.patch.object(omabox, "rsshub_session", slow_start), \
+                mock.patch.object(omabox, "gather_source") as gather:
+            self.fetch()
+            found = {"url": x_source["url"], "title": "Rowan"}
+            with mock.patch.object(omabox, "discover", lambda url: found), contextlib.redirect_stdout(io.StringIO()):
+                omabox.cmd_add(argparse.Namespace(url=x_source["url"], name="Rowan", cadence="daily"))
+        gather.assert_not_called()
 
     def tick(self):
         loads, versions = [], []

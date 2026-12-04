@@ -3262,6 +3262,12 @@ def load_sources(path=None):
     return sources
 
 
+def listed(name, url):
+    """The source as sources.toml has it now; None once it was removed, renamed or given another url."""
+    source = {source["name"]: source for source in load_sources()}.get(name)
+    return source if source and source["url"] == url else None
+
+
 def toml_string(value):
     # JSON string escapes are a subset of TOML basic-string escapes; JSON leaves DEL raw, which TOML refuses.
     return json.dumps(str(value), ensure_ascii=False).replace("\x7f", "\\u007f")
@@ -4947,7 +4953,7 @@ def run_fetch(args, snapshot=None):
         print("network: no DNS answer after 60s, fetching anyway", file=sys.stderr)
     stamp = now_iso()
     versions = {}
-    for source in sources:
+    for source in load_sources():
         if source.get("version_command"):
             version = installed_version(source["version_command"])
             if version:
@@ -4959,22 +4965,30 @@ def run_fetch(args, snapshot=None):
         # them as fetched. sources.toml is read again so a source added, removed or renamed meanwhile stays as is.
         with locked():
             state = load_state()
-            if {source["name"]: source["url"] for source in load_sources()}.get(result.name) == result.url:
+            if listed(result.name, result.url):
                 added[result.name] = result(state)
                 save_state(state)
         stored.add(result.name)
         return result
 
+    def still_due(source):
+        # minutes can pass before a source's turn: the network, RSSHub's start and the sources before it
+        current = listed(source["name"], source["url"])
+        return current if current and due_sources([current], snapshot, args) else None
+
+    def gather(snapshot, source, stamp):
+        current = still_due(source)
+        return store(gather_source(snapshot, current, stamp) if current
+                     else Gathered(source["name"], source["url"], stamp, store=lambda state: 0))
+
     for source in due:
         if not needs_rsshub(source["url"]):
-            store(gather_source(snapshot, source, stamp))
-    via_rsshub = [source for source in due if needs_rsshub(source["url"])]
+            gather(snapshot, source, stamp)
+    via_rsshub = [source for source in due if needs_rsshub(source["url"]) and still_due(source)]
     if via_rsshub:
         try:
             with rsshub_session():
-                for result in gather_via_rsshub(
-                        snapshot, via_rsshub, stamp,
-                        gather=lambda snapshot, source, stamp: store(gather_source(snapshot, source, stamp))):
+                for result in gather_via_rsshub(snapshot, via_rsshub, stamp, gather=gather):
                     if result.name not in stored:
                         store(result)
         except Exception as error:
@@ -5091,10 +5105,12 @@ def cmd_add(args):
     print(f"added {shown(name)}: {shown(found['url'])}")
     if args.cadence != "paused":
         with rsshub_session(needs_rsshub(source["url"])):
+            if not listed(name, source["url"]):
+                return
             result = gather_source(load_state(), source, now_iso(), get=discovered_or_download)
         with locked():
             state = load_state()
-            if any(s["name"] == name and s["url"] == source["url"] for s in load_sources()):
+            if listed(name, source["url"]):
                 result(state)
                 save_state(state)
 
@@ -5991,6 +6007,8 @@ def load_replies(item_id, refresh=False, fetch=download, session=rsshub_session,
     url = f"{RSSHUB_BASE}/twitter/tweet/{ref[0]}/status/{ref[1]}?format=json&sorted=false"
     try:
         with session():
+            if not listed(source["name"], source["url"]):
+                raise RuntimeError("the source was removed")
             _, data = fetch(url)
         threads = rank_threads(thread_replies(parse_replies(data, ref[1]), ref[0]), ref[0])
         face = post_avatar(data, ref[1]) if item.get("repost") else ""
