@@ -211,31 +211,50 @@ Panel {
     list.maxRows = Math.min(10, i)
   }
 
-  onItemsChanged: keepPlace(feedList, items, "id")
+  onItemsChanged: keepPlace(feedList, items, ["id"])
   onReadingIndexChanged: {
     if (readingIndex >= 0) root.cursor = readingIndex
     else if (reading) Qt.callLater(closeGoneReader)
   }
-  onNoteRowsChanged: keepPlace(notificationList, noteRows, "file")
+  onNoteRowsChanged: {
+    var newest = newestDue && cursor === 0
+    newestDue = false
+    keepPlace(notificationList, noteRows, ["file"])
+    if (newest && !reading) root.cursor = 0
+  }
+  onSourcesChanged: keepPlace(sourceList, sources, ["name", "url"])
+
+  // Opening Notifications first shows the list of the last visit: an unmoved cursor goes to the newest row of the next.
+  property bool newestDue: false
 
   // A new JS array as model resets a ListView to its top, and the rows change on every read mark, snooze and file
-  // write. Models are set here instead, and the rows that were on screen go back to the same place.
-  function keepPlace(view, rows, key) {
+  // write. Models are set here instead; the cursor and the rows that were on screen go back to the same place.
+  function keepPlace(view, rows, keys) {
     var current = view.model || []
+    var find = Model.rowFinder(rows, keys)
     var top = view.atYBeginning ? -1 : view.indexAt(0, view.contentY + 1)
     var anchors = []
     for (var k = top; top >= 0 && k < current.length && anchors.length < 8; k++) {
       var row = view.itemAtIndex(k)
-      if (row) anchors.push({ key: current[k][key], offset: row.y - view.contentY })
+      if (row) anchors.push({ index: find(current[k]), offset: row.y - view.contentY })
     }
+    var cursorRow = view.itemAtIndex(root.cursor)
+    // Rows that arrive above a list at its top push the cursor down: it stays in sight.
+    var follow = top < 0 && cursorRow && cursorRow.y < view.contentY + view.height
+    // Before the new model is set: current follows the list's model.
+    var kept = Model.keptIndex(current, root.cursor, find)
     view.model = rows
+    // onReadingIndexChanged moves the cursor of an open post.
+    if (view === root.list && !reading) {
+      root.cursor = kept
+      // Later: a new filter or search sets the cursor right after its rows.
+      if (follow) Qt.callLater(function() { view.positionViewAtIndex(root.cursor, ListView.Contain) })
+    }
     for (var a = 0; a < anchors.length; a++) {
-      for (var i = 0; i < rows.length; i++) {
-        if (rows[i][key] !== anchors[a].key) continue
-        view.positionViewAtIndex(i, ListView.Beginning)
-        view.contentY -= anchors[a].offset
-        return
-      }
+      if (anchors[a].index < 0) continue
+      view.positionViewAtIndex(anchors[a].index, ListView.Beginning)
+      view.contentY -= anchors[a].offset
+      return
     }
   }
 
@@ -303,7 +322,8 @@ Panel {
     root.mode = "list"
     root.message = ""
     root.readingId = ""
-    if (value === "notifications") refreshNotifications()
+    root.newestDue = value === "notifications"
+    if (newestDue) refreshNotifications()
     if (value === "sources") refreshSources()
     root.cursor = firstSelectable()
     Qt.callLater(function() { root.list.positionViewAtBeginning() })
@@ -818,7 +838,6 @@ Panel {
     var row = index >= 0 && index < noteRows.length ? noteRows[index] : null
     if (!row || !row.file) return
     root.notifications = notifications.filter(function(other) { return other.file !== row.file })
-    root.cursor = Math.min(root.cursor, Math.max(0, root.noteRows.length - 1))
     removeNotifications(["forget-notification", "--", row.file])
   }
 
@@ -958,7 +977,6 @@ Panel {
       }
       try { root.sources = JSON.parse(text) } catch (e) { root.message = text }
       root.sourcesLoaded = true
-      if (root.view === "sources") root.cursor = Math.min(root.cursor, Math.max(0, root.sources.length - 1))
     })
   }
 
@@ -2438,7 +2456,6 @@ Panel {
           clip: true
           spacing: Style.space(2)
           boundsBehavior: Flickable.StopAtBounds
-          model: root.sources
           delegate: sourceRow
         }
 

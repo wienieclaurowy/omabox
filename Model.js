@@ -84,6 +84,23 @@ function clearableIds(items) {
   return ids
 }
 
+// Where a row of the list shown before is in rows, -1 when it is gone. A later key counts when the ones before it match
+// no row: a renamed source keeps its url.
+function rowFinder(rows, keys) {
+  var places = keys.map(function(key) { return new Map(rows.map(function(row, i) { return [row[key], i] })) })
+  return function(row) {
+    for (var k = 0; k < keys.length; k++) if (places[k].has(row[keys[k]])) return places[k].get(row[keys[k]])
+    return -1
+  }
+}
+
+// The cursor's place once its list changed: on the same row, else on the next one that is left, else on the last one before.
+function keptIndex(before, cursor, find) {
+  for (var below = cursor; below < before.length; below++) if (find(before[below]) >= 0) return find(before[below])
+  for (var above = Math.min(cursor, before.length) - 1; above >= 0; above--) if (find(before[above]) >= 0) return find(before[above])
+  return 0
+}
+
 function filterLabel(filter, Tr) {
   return filter === "later" ? Tr.t("feed.filterReadLater") : String(filter || "").toUpperCase()
 }
