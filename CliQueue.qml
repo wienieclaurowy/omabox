@@ -15,6 +15,10 @@ Process {
     next()
   }
 
+  function waiting(commands) {
+    return jobs.some(function(job) { return commands.indexOf(job.args[0]) >= 0 })
+  }
+
   function next() {
     if (running || jobs.length === 0) return
     stdinEnabled = true

@@ -61,8 +61,8 @@ Panel {
   property bool catchupOpen: false
   // The rows Clear or the mark-read picker asks about: one that arrives meanwhile was never seen and is left alone.
   property var askedRows: []
-  // Index into muteRules of the rule Tab put in the mute field for editing, -1 when the field adds a new one.
-  property int mutePick: -1
+  // The mute rule Tab put in the mute field for editing, "" when the field adds a new one.
+  property string mutePick: ""
   property date now: new Date()
   property var notifications: []
   property bool dnd: false
@@ -224,7 +224,7 @@ Panel {
     keepPlace(notificationList, noteRows, ["file"])
     if (newest && !reading) root.cursor = 0
   }
-  onSourcesChanged: keepPlace(sourceList, sources, ["name", "url"])
+  onSourcesChanged: keepPlace(sourceList, sources, ["url", "name"])
 
   // Opening Notifications first shows the list of the last visit: an unmoved cursor goes to the newest row of the next.
   property bool newestDue: false
@@ -978,22 +978,44 @@ Panel {
     })
   }
 
+  // A list read during a rename waits: new rows would empty its field.
+  property bool sourcesDue: false
+  onModeChanged: if (sourcesDue && mode !== "rename") refreshSources()
+
   function refreshSources() {
+    root.sourcesDue = false
     runCli(["sources", "--json"], function(code, text) {
+      // Each of these reads the list again: until then it would undo what updateSource shows.
+      if (cli.waiting(["cadence", "rename", "remove", "mute", "unmute"])) return
+      if (root.mode === "rename") {
+        root.sourcesDue = true
+        return
+      }
       if (code !== 0) {
         root.messageError = true
         root.message = text
         return
       }
+      var source = currentSource
       try { root.sources = JSON.parse(text) } catch (e) { root.message = text }
       root.sourcesLoaded = true
+      // The question or mute form would turn to a neighbour.
+      if ((mode === "confirm" || mode === "mute") && Model.rowFinder(sources, ["url", "name"])(source) < 0) cancelTyping()
     })
   }
 
+  // Shows a change at once, so the next key acts on what it will be; fields null removes the source.
+  function updateSource(source, fields) {
+    root.message = ""
+    root.sources = fields ? sources.map(function(other) { return other === source ? Object.assign({}, other, fields) : other })
+      : sources.filter(function(other) { return other !== source })
+  }
+
   function afterSourceChange(code, text) {
-    root.busy = false
-    root.messageError = code !== 0
-    root.message = code === 0 ? "" : text
+    if (code !== 0) {
+      root.messageError = true
+      root.message = text
+    }
     refreshSources()
   }
 
@@ -1109,7 +1131,10 @@ Panel {
     root.busy = true
     root.mode = "list"
     focusCatcher()
-    runCli(["add", "--name=" + name, "--", root.discovered.url], afterSourceChange)
+    runCli(["add", "--name=" + name, "--", root.discovered.url], function(code, text) {
+      root.busy = false
+      afterSourceChange(code, text)
+    })
   }
 
   function startRename() {
@@ -1131,13 +1156,15 @@ Panel {
     focusCatcher()
     var name = String(text || "").trim()
     if (!source || name === "" || name === source.name) return
+    // Not shown at once: the CLI can refuse the name, and the next action would go to the source that has it.
+    root.message = ""
     runCli(["rename", "--", source.name, name], afterSourceChange)
   }
 
   function startMute() {
     if (!currentSource) return
     root.mode = "mute"
-    root.mutePick = -1
+    root.mutePick = ""
     root.message = ""
     Qt.callLater(function() {
       muteField.text = ""
@@ -1148,14 +1175,15 @@ Panel {
   function pickMute(index) {
     var rules = root.muteRules
     if (rules.length === 0) return
-    root.mutePick = (index + rules.length) % rules.length
-    muteField.text = rules[root.mutePick]
+    root.mutePick = rules[(index + rules.length) % rules.length]
+    muteField.text = root.mutePick
     muteField.selectAll()
     muteField.forceActiveFocus()
   }
 
   function stepMutePick(step) {
-    pickMute(root.mutePick < 0 ? (step > 0 ? 0 : -1) : root.mutePick + step)
+    var picked = root.muteRules.indexOf(root.mutePick)
+    pickMute(picked < 0 ? (step > 0 ? 0 : -1) : picked + step)
   }
 
   // Rules are added and removed one at a time, so commas and anything else inside a regex need no escaping.
@@ -1165,8 +1193,8 @@ Panel {
     if (!source) return
     var rule = String(text || "").trim()
     var rules = root.muteRules
-    var picked = root.mutePick >= 0 && root.mutePick < rules.length ? rules[root.mutePick] : ""
-    root.mutePick = -1
+    var picked = root.mutePick
+    root.mutePick = ""
     muteField.text = ""
     if (picked !== "") {
       if (rule === picked) return
@@ -1188,7 +1216,7 @@ Panel {
 
   function removeMute(rule) {
     if (!currentSource) return
-    root.mutePick = -1
+    root.mutePick = ""
     muteField.text = ""
     runCli(["unmute", "--", currentSource.name, rule], afterMuteChange)
   }
@@ -1196,6 +1224,7 @@ Panel {
   function toggleReposts() {
     var source = currentSource
     if (!source || !source.x_hidden) return
+    updateSource(source, { x_hidden: Object.assign({}, source.x_hidden, { reposts: !source.x_hidden.reposts }) })
     runCli([source.x_hidden.reposts ? "unmute" : "mute", "--reposts", "--", source.name], afterMuteChange)
   }
 
@@ -1211,12 +1240,14 @@ Panel {
   }
 
   function setCadence(cadence) {
-    if (currentSource && cadence !== currentSource.cadence) runCli(["cadence", "--", currentSource.name, cadence], afterSourceChange)
+    var source = currentSource
+    if (!source || cadence === source.cadence) return
+    updateSource(source, { cadence: cadence })
+    runCli(["cadence", "--", source.name, cadence], afterSourceChange)
   }
 
   function togglePause() {
-    if (!currentSource) return
-    runCli(["cadence", "--", currentSource.name, currentSource.cadence === "paused" ? "daily" : "paused"], afterSourceChange)
+    if (currentSource) setCadence(currentSource.cadence === "paused" ? "daily" : "paused")
   }
 
   function askRemove() {
@@ -1234,7 +1265,9 @@ Panel {
   function confirmRemove(yes) {
     var source = currentSource
     root.mode = "list"
-    if (yes && source) runCli(["remove", "--", source.name], afterSourceChange)
+    if (!yes || !source) return
+    updateSource(source, null)
+    runCli(["remove", "--", source.name], afterSourceChange)
   }
 
   function cancelTyping() {
@@ -2262,7 +2295,7 @@ Panel {
           InputField {
             id: muteField
             width: parent.width
-            placeholderText: root.mutePick >= 0 ? Tr.t("mute.removePlaceholder")
+            placeholderText: root.mutePick !== "" ? Tr.t("mute.removePlaceholder")
               : root.muteRules.length > 0 ? Tr.t("mute.pickPlaceholder") : Tr.t("mute.placeholder")
             foreground: root.fg
             font.family: root.fontFamily
@@ -2286,7 +2319,7 @@ Panel {
                 id: ruleChip
                 required property var modelData
                 required property int index
-                readonly property bool picked: index === root.mutePick
+                readonly property bool picked: modelData === root.mutePick
                 width: ruleRow.implicitWidth + Style.space(16)
                 height: ruleRow.implicitHeight + Style.space(6)
                 radius: height / 2

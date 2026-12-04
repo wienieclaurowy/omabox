@@ -33,11 +33,12 @@ TestCase {
 
   function test_the_cursor_stays_on_its_row() {
     function rows(names) { return names.map(function(name) { return { name: name.toLowerCase(), url: name.toUpperCase() } }) }
-    function kept(before, cursor, after) { return Model.keptIndex(rows(before), cursor, Model.rowFinder(after, ["name", "url"])) }
+    function kept(before, cursor, after) { return Model.keptIndex(rows(before), cursor, Model.rowFinder(after, ["url", "name"])) }
     compare(kept(["a", "b", "c"], 1, rows(["x", "a", "b", "c"])), 2)
     compare(kept(["a", "b", "c"], 1, rows(["c", "a"])), 0, "gone: the next row")
     compare(kept(["a", "b", "c"], 2, rows(["a", "b"])), 1, "gone and last: the row above")
     compare(kept(["a", "b"], 1, [{ name: "z", url: "A" }, { name: "new", url: "B" }]), 1, "renamed")
+    compare(kept(["a", "b"], 1, [{ name: "b", url: "other" }, { name: "a", url: "A" }]), 0, "new url")
     compare(kept(["a"], 0, []), 0)
     compare(kept([], 3, rows(["a"])), 0)
   }

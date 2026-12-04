@@ -85,7 +85,7 @@ function clearableIds(items) {
 }
 
 // Where a row of the list shown before is in rows, -1 when it is gone. A later key counts when the ones before it match
-// no row: a renamed source keeps its url.
+// no row: a renamed source keeps its url, one whose reposts get hidden its name.
 function rowFinder(rows, keys) {
   var places = keys.map(function(key) { return new Map(rows.map(function(row, i) { return [row[key], i] })) })
   return function(row) {
@@ -94,7 +94,7 @@ function rowFinder(rows, keys) {
   }
 }
 
-// The cursor's place once its list changed: on the same row, else on the next one that is left, else on the last one before.
+// The cursor's place once its list changed: on the same row, else on the next one left, else on the last one before.
 function keptIndex(before, cursor, find) {
   for (var below = cursor; below < before.length; below++) if (find(before[below]) >= 0) return find(before[below])
   for (var above = Math.min(cursor, before.length) - 1; above >= 0; above--) if (find(before[above]) >= 0) return find(before[above])
