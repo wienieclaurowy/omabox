@@ -834,13 +834,25 @@ def fit_pixel_budget(item):
         item["replies_html"] = trim_pictures(item["replies_html"], allowed)
 
 
-def store_part(item_id, fields):
-    """Stores an article's or the comments' fields on the post; fields then holds what was stored."""
-    def change(stored):
+def store_part(item, fields):
+    """Stores an article's or the comments' fields on the post; fields then holds what was stored. item: the post as
+    read before the fetch. A part stored or forgotten since then, or a post removed or relinked, refuses them."""
+    same = ["id", "link", *(key for key in ("full_fetched", "replies_fetched") if key in fields)]
+    with locked():
+        state = load_state()
+        stored = next((i for i in state["items"] if all(i.get(key) == item.get(key) for key in same)), None)
+        if stored is None:
+            raise ValueError("the post was removed or changed meanwhile")
         stored.update(fields)
         fit_pixel_budget(stored)
         fields.update({key: stored[key] for key in fields})
-    update_items([item_id], change)
+        save_state(state)
+
+
+def while_stored(item_id):
+    """only_while the post is still there."""
+    live = LiveState()
+    return only_while(lambda: any(item["id"] == item_id for item in live()["items"]))
 
 
 class ImageFetcher:
@@ -5780,7 +5792,7 @@ def load_article(item_id, refresh=False, fetch=download_public, image_fetch=down
     except Exception as error:
         raise ValueError(article_error(error)) from None
     fields["full_fetched"] = now_iso()
-    store_part(item_id, fields)
+    store_part(item, fields)
     return fields, False
 
 
@@ -5797,7 +5809,8 @@ def cmd_article(args):
         print(json.dumps({"id": args.id, "forgotten": True}) if args.json else f"{args.id}: back to the feed version")
         return
     try:
-        fields, cached = load_article(args.id, args.refresh)
+        with while_stored(args.id):
+            fields, cached = load_article(args.id, args.refresh)
     except ValueError as error:
         if args.json:
             print(json.dumps({"error": str(error)}, ensure_ascii=False))
@@ -6008,9 +6021,10 @@ def fetch_avatars(urls, fetch=download_limited, directory=None):
     """Avatar URL -> file name in the image cache, for those that download as pictures, the first
     MAX_AVATARS_PER_ITEM accounts only. In parallel: a post's replies come from dozens of accounts."""
     directory = Path(directory or IMAGE_DIR)
-    end = budget_end()
+    end, wanted = budget_end(), getattr(BUDGET, "wanted", None)
 
     def one(url):
+        BUDGET.wanted = wanted
         try:
             with time_budget(at=end):
                 picture = cache_avatar(url, fetch, directory)
@@ -6019,8 +6033,8 @@ def fetch_avatars(urls, fetch=download_limited, directory=None):
         return url, picture[0] if picture else None
 
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        wanted = list(dict.fromkeys(urls))[:MAX_AVATARS_PER_ITEM]
-        return {url: name for url, name in pool.map(one, wanted) if name}
+        faces = list(dict.fromkeys(urls))[:MAX_AVATARS_PER_ITEM]
+        return {url: name for url, name in pool.map(one, faces) if name}
 
 
 def local_stamp(value):
@@ -6182,7 +6196,7 @@ def load_replies(item_id, refresh=False, fetch=download, session=rsshub_session,
     with locked():
         if x_token_changed(token):
             raise ValueError("the X token was changed meanwhile")
-        store_part(item_id, fields)
+        store_part(item, fields)
     return fields, False
 
 
@@ -6241,7 +6255,7 @@ def store_replies(item, threads, author, site, image_fetch=download_limited):
     fields = {"replies_html": replies_markup(threads, author, stamp,
                                              ImageFetcher(item["link"], image_fetch, spent=post_pixels(item)), avatars, site),
               "replies_count": len(shown), "replies_fetched": stamp}
-    store_part(item["id"], fields)
+    store_part(item, fields)
     return fields
 
 
@@ -6251,7 +6265,7 @@ REPLIES_SECONDS = 240
 
 def cmd_replies(args):
     try:
-        with time_budget(REPLIES_SECONDS):
+        with time_budget(REPLIES_SECONDS), while_stored(args.id):
             fields, cached = load_replies(args.id, args.refresh)
     except ValueError as error:
         if args.json:

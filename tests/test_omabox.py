@@ -1371,7 +1371,7 @@ class ImageTest(unittest.TestCase):
         with mock.patch.object(omabox, "STATE_PATH", state_path):
             omabox.save_state({"items": [{"id": "a", "html": "", "full_html": picture(1) + picture(2)}]})
             fields = {"replies_html": picture(3) + picture(4)}
-            omabox.store_part("a", fields)
+            omabox.store_part({"id": "a"}, fields)
             self.assertEqual(fields["replies_html"], "<p>▢ image</p><p>▢ image</p>")
             self.assertEqual(omabox.load_state()["items"][0]["replies_html"], fields["replies_html"])
 
@@ -5251,6 +5251,36 @@ class RepliesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "the X token was changed"):
             omabox.load_replies("x", fetch=self.fetch, session=session, image_fetch=self.picture)
         self.assertNotIn("replies_html", omabox.load_state()["items"][0])
+
+    def test_a_post_removed_while_its_parts_load_gets_no_more_requests(self):
+        def face(url, limit):
+            omabox.check_wanted()
+            return png(64, 48)
+
+        def load(item_id, refresh):
+            self.assertEqual(len(omabox.fetch_avatars([f"https://faces.example/{item_id}-1.png"], face)), 1)
+            omabox.save_state({"items": []})
+            self.assertEqual(omabox.fetch_avatars([f"https://faces.example/{item_id}-2.png"], face), {})
+            omabox.check_wanted()
+
+        for command, loader, iid in ((omabox.cmd_article, "load_article", "blog"), (omabox.cmd_replies, "load_replies", "x")):
+            omabox.save_state({"items": [{"id": iid}]})
+            with self.subTest(loader), mock.patch.object(omabox, loader, load), self.assertRaises(TimeoutError):
+                command(argparse.Namespace(id=iid, refresh=False, json=True, forget=False))
+
+    def test_an_article_forgotten_while_it_is_fetched_again_stays_forgotten(self):
+        state = omabox.load_state()
+        state["items"][1].update(full_html="<p>Old</p>", full_fetched="2026-09-26T17:00:00Z")
+        omabox.save_state(state)
+
+        def article(*_args, **_kwargs):
+            with contextlib.redirect_stdout(io.StringIO()):
+                omabox.cmd_article(argparse.Namespace(id="blog", forget=True, json=True))
+            return {"full_html": "<p>New</p>"}
+
+        with mock.patch.object(omabox, "fetch_article", article), self.assertRaisesRegex(ValueError, "changed meanwhile"):
+            omabox.load_article("blog", refresh=True)
+        self.assertNotIn("full_html", omabox.load_state()["items"][1])
 
     def test_another_feeds_link_to_x_gets_no_replies_and_no_token(self):
         state = omabox.load_state()
