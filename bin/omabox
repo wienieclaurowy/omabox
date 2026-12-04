@@ -4745,12 +4745,12 @@ def ytdl_tokens(urls, folder):
 
 
 def window_addresses(run=subprocess.run):
-    """Hyprland client window addresses, or None outside Hyprland."""
+    """Hyprland's client windows, {address: pid}, or None outside Hyprland."""
     if not shutil.which("hyprctl") or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         return None
     out = run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=5).stdout
     try:
-        return {client["address"] for client in json.loads(out)}
+        return {client["address"]: client["pid"] for client in json.loads(out)}
     except (ValueError, KeyError, TypeError):
         return None
 
@@ -6595,6 +6595,17 @@ def session_alive(group):
     return False
 
 
+def started_window(process, started, windows, before):
+    """Address of the window the process started at `started` opened, or None so far. Any app can open one meanwhile:
+    a window outside its session counts only once it handed over to a running copy (exit 0) or after 3 seconds."""
+    new = {address: pid for address, pid in (windows() or {}).items() if address not in before}
+    for address, pid in new.items():
+        with contextlib.suppress(OSError):
+            if os.getsid(pid) == process.pid:
+                return address
+    return next(iter(new), None) if exit_status(process) == 0 or time.monotonic() > started + 3 else None
+
+
 def cmd_view(args, windows=None, run=subprocess.Popen):
     """Opens pictures in the default viewer and returns when its window closes. Waits on the window, not the
     process: single-instance viewers (loupe, eog) hand off to a running copy and exit at once. The viewer gets
@@ -6618,13 +6629,16 @@ def cmd_view(args, windows=None, run=subprocess.Popen):
             # no window to wait on: a single-instance viewer may still be reading the copies after its launcher exits
             keep = True
             sys.exit(viewer.wait())
-        window, deadline = None, time.monotonic() + 10
+        window, started = None, time.monotonic()
         while window is None:
-            if time.monotonic() > deadline or (exit_status(viewer) not in (None, 0)):
+            if time.monotonic() > started + 10 or (exit_status(viewer) not in (None, 0)):
                 sys.exit(f"{argv[0]} opened no window")
             time.sleep(0.2)
-            window = next(iter((windows() or before) - before), None)
-        while window in (windows() or set()):
+            window = started_window(viewer, started, windows, before)
+        while window in (windows() or {}):
+            # remove_old_views goes by age
+            with contextlib.suppress(OSError):
+                os.utime(folder)
             time.sleep(0.3)
     finally:
         if viewer is not None and not keep:
@@ -6911,16 +6925,16 @@ def cmd_play(args, run=subprocess.Popen, windows=window_addresses, poll_every=0.
             mpv_playlist(ours, files)
         else:
             ours.close()
-        deadline = time.monotonic() + wait_seconds
+        started = time.monotonic()
         window = None
         while before is not None:
-            window = next(iter((windows() or before) - before), None)
+            window = started_window(player, started, windows, before)
             if window:
                 break
             # exit 0 before a window is a single-instance player handing the videos to its running copy
             if exit_status(player) not in (None, 0):
                 sys.exit(shown(f"{argv[0]} could not play {urls[start]}"))
-            if time.monotonic() > deadline:
+            if time.monotonic() > started + wait_seconds:
                 sys.exit(f"{argv[0]} opened no window")
             time.sleep(poll_every)
         print("opened", flush=True)
@@ -6929,7 +6943,7 @@ def cmd_play(args, run=subprocess.Popen, windows=window_addresses, poll_every=0.
         player.wait()
         done = True
         ours.close()
-        while window and window in (windows() or set()):
+        while window and window in (windows() or {}):
             time.sleep(poll_every)
     finally:
         # no window in time, or this run ended (SIGTERM from the panel's supervisor): the player and whatever it

@@ -4438,7 +4438,20 @@ class ViewerTest(unittest.TestCase):
         pictures = [cache / "0123456789abcdef0123.png", cache / "fedcba98765432100123.jpg"]
         for n, picture in enumerate(pictures):
             picture.write_bytes(b"picture %d" % n)
-        seen, looks = {}, iter([set(), {"0xa"}, {"0xa"}, set()])
+        seen = {}
+
+        def look():
+            yield {}
+            viewer, other = {"0xa": seen["viewer"].pid}, {"0xb": os.getpid()}
+            yield other
+            yield viewer | other
+            # hours later
+            os.utime(Path(seen["argv"][-1]).parent, (0, 0))
+            yield viewer
+            omabox.remove_old_views(self.runtime)
+            self.assertTrue(Path(seen["argv"][-1]).exists())
+            yield other
+        looks = look()
 
         def run(argv, **kwargs):
             folder = Path(argv[-1]).parent
@@ -4458,12 +4471,13 @@ class ViewerTest(unittest.TestCase):
         self.assertTrue(seen["argv"][2].endswith("/2.jpg"))
         self.assertFalse(Path(seen["argv"][-1]).parent.exists())
         self.assertIsNotNone(seen["viewer"].poll())
+        self.assertEqual(list(looks), [])
 
     def test_a_player_without_a_window_goes_with_everything_it_started(self):
         pidfile = self.runtime / "child"
         player = ["sh", "-c", 'sleep 91 & echo $! > "$0"; wait', str(pidfile)]
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
-            omabox.cmd_play(argparse.Namespace(urls=["https://video.example.com/clip.mp4"], start=0), windows=lambda: set(),
+            omabox.cmd_play(argparse.Namespace(urls=["https://video.example.com/clip.mp4"], start=0), windows=dict,
                             wait_seconds=0.5, poll_every=0.1, relay=lambda urls: urls, focus=lambda window: None,
                             players=lambda files, start, ipc=None: player)
         child = int(pidfile.read_text())
@@ -4527,7 +4541,7 @@ class ViewerTest(unittest.TestCase):
         def windows():
             looks.append(1)
             shown = window_after < len(looks) <= (window_gone_after or window_after + 1)
-            return {"0xa", "0xplayer"} if shown else {"0xa"}
+            return {"0xa": 1, "0xplayer": Player.pid} if shown else {"0xa": 1}
 
         def relay(urls):
             return [f"http://127.0.0.1:9/t/{index}.mp4" for index in range(len(urls))]
@@ -4536,7 +4550,8 @@ class ViewerTest(unittest.TestCase):
             return ["mpv", f"--playlist-start={start}", "--"] + urls
 
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), mock.patch.dict(omabox.os.environ, {"http_proxy": "http://192.0.2.1:3128"}):
+        with contextlib.redirect_stdout(out), mock.patch.object(omabox.os, "getsid", lambda pid: pid), \
+                mock.patch.dict(omabox.os.environ, {"http_proxy": "http://192.0.2.1:3128"}):
             omabox.cmd_play(argparse.Namespace(urls=urls, start=start), run, windows, poll_every=0, wait_seconds=5,
                             relay=relay, focus=lambda address: launched.append("focus " + address),
                             players=players or mpv_only, direct_players=direct_players or mpv_only)
