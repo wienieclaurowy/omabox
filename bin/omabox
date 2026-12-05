@@ -446,9 +446,12 @@ class DeadlineConnection:
         # http.client connects inside its own send, which would leave no moment between connecting and sending
         if self.sock is None:
             self.connect()
-        check_wanted()
+        self.last_check()
         self.sock.settimeout(self.deadline.left(self.per_read))
         super().send(data)
+
+    def last_check(self):
+        check_wanted()
 
 
 def connect_checked(address, timeout, source_address, public, deadline=None):
@@ -692,11 +695,10 @@ class OwnedLoopbackConnection(DeadlineConnection, http.client.HTTPConnection):
                 raise ConnectionResetError(f"127.0.0.1:{self.port} closed the connection")
             raise ForeignPeer(f"127.0.0.1:{self.port} is held by another account (uid {uid}), not Omabox's RSSHub")
 
-    def send(self, data):
-        if self.sock is None:
-            self.connect()
+    def last_check(self):
+        # the token last: rereading the sources can wait, and the token may change meanwhile
+        super().last_check()
         refuse_old_x_token()
-        super().send(data)
 
 
 class OwnedLoopbackHandler(urllib.request.HTTPHandler):
@@ -4491,11 +4493,27 @@ def x_token_changed(used=None):
     return used is not None and saved_x_token(used[0]) != used[1]
 
 
-def end_rsshub(run=subprocess.run):
+def end_rsshub(run=subprocess.run, seconds=60):
     """Ends the container another run is using, without the lock that run holds; False when it may still be up. The
     marker stays: that run removes it, and may be about to start a container it has to record."""
+    deadline = time.monotonic() + seconds
     record = read_rsshub_marker()
+    # no id yet while that run's `run` call is busy: the engine lists nothing until the container exists
+    while record and not record.get("id") and rsshub_lock_held():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.2)
+        record = read_rsshub_marker()
     return record is None or bool(record) and end_containers(run, record)
+
+
+def rsshub_lock_held():
+    with rsshub_lock(runtime_dir()) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
 
 
 def cmd_x_token(args):

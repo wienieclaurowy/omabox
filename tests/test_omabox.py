@@ -6105,6 +6105,45 @@ class FetchLockTest(unittest.TestCase):
                 self.assertRaisesRegex(SystemExit, "saved, but the running X session could not be stopped"):
             omabox.main(["x-token", "--set"])
 
+    def test_a_container_still_starting_is_waited_for_before_the_token_change_is_done(self):
+        engine, record = FakeEngine(), {"engine": "podman", "label": "c4" * 16}
+        omabox.write_rsshub_marker(record)
+
+        def started(_seconds):
+            omabox.write_rsshub_marker({**record, "id": engine.add({omabox.RSSHUB_LABEL: record["label"]})})
+
+        with omabox.rsshub_lock(omabox.runtime_dir()) as held:
+            omabox.fcntl.flock(held, omabox.fcntl.LOCK_EX)
+            self.assertFalse(omabox.end_rsshub(engine, seconds=0))
+            with mock.patch.object(omabox.time, "sleep", started):
+                self.assertTrue(omabox.end_rsshub(engine))
+            self.assertEqual(engine.containers, {})
+        # no run holds the lock: the marker was left by a killed one and nothing is starting
+        omabox.write_rsshub_marker(record)
+        self.assertTrue(omabox.end_rsshub(engine, seconds=0))
+
+    def test_a_token_changed_while_the_sources_are_reread_sends_nothing(self):
+        token_path = self.root / "x-token"
+        omabox.save_x_token("a1" * 20, token_path)
+        checks = []
+
+        def wanted():
+            checks.append(1)
+            # the third: after building the connection and connecting, right before the send
+            if len(checks) == 3:
+                omabox.save_x_token("b2" * 20, token_path)
+
+        with socket.create_server(("127.0.0.1", 0)) as server, mock.patch.object(omabox, "peer_uid", lambda _s: os.getuid()), \
+                mock.patch.object(omabox, "RSSHUB_TOKEN", (token_path, "a1" * 20)), \
+                mock.patch.object(omabox, "check_wanted", wanted):
+            connection = omabox.OwnedLoopbackConnection("127.0.0.1", server.getsockname()[1])
+            with self.assertRaises(omabox.XTokenChanged):
+                connection.request("GET", "/")
+            connection.close()
+            accepted, _ = server.accept()
+            with accepted:
+                self.assertEqual(accepted.recv(100), b"")
+
     def test_a_connection_opened_before_the_x_token_changed_sends_nothing(self):
         token_path = self.root / "x-token"
         omabox.save_x_token("a1" * 20, token_path)
