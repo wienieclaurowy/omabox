@@ -4493,7 +4493,8 @@ def x_token_changed(used=None):
     return used is not None and saved_x_token(used[0]) != used[1]
 
 
-def end_rsshub(run=subprocess.run, seconds=60):
+# seconds: well under the panel's 60 s for x-token, which must still print its failure after the wait
+def end_rsshub(run=subprocess.run, seconds=20):
     """Ends the container another run is using, without the lock that run holds; False when it may still be up. The
     marker stays: that run removes it, and may be about to start a container it has to record."""
     deadline = time.monotonic() + seconds
