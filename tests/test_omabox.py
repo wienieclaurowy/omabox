@@ -6105,6 +6105,23 @@ class FetchLockTest(unittest.TestCase):
                 self.assertRaisesRegex(SystemExit, "saved, but the running X session could not be stopped"):
             omabox.main(["x-token", "--set"])
 
+    def test_a_retry_after_a_failed_stop_stops_the_old_x_session(self):
+        token_path, results, ended = self.root / "x-token", [False, False, True], []
+        omabox.save_x_token("a1" * 20, token_path)
+
+        def end():
+            ended.append(1)
+            return results.pop(0)
+
+        with mock.patch.object(omabox, "X_TOKEN_PATH", token_path), mock.patch.object(omabox, "end_rsshub", end):
+            for _ in range(2):
+                with self.assertRaisesRegex(SystemExit, "removed, but the running X session could not be stopped"):
+                    omabox.main(["x-token", "--remove"])
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                omabox.main(["x-token", "--remove"])
+                omabox.main(["x-token", "--remove"])
+        self.assertEqual((len(ended), out.getvalue()), (3, "removed\nremoved\n"))
+
     def test_a_container_still_starting_is_waited_for_before_the_token_change_is_done(self):
         engine, record = FakeEngine(), {"engine": "podman", "label": "c4" * 16}
         omabox.write_rsshub_marker(record)

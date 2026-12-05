@@ -4523,18 +4523,35 @@ def cmd_x_token(args):
         print(json.dumps({"saved": saved}) if args.json else ("saved" if saved else "not saved"))
         return
     token = sys.stdin.readline() if args.set else ""
+    # written before the token changes and kept until its old session is gone: a retry stops it again
+    pending, mark = STATE_PATH.parent / "omabox-rsshub.stop", secrets.token_hex(8).encode()
     # the lock results are stored under: none that the old token fetched is stored after this
     with locked():
-        before = saved_x_token()
+        after = token.strip()
+        if after != saved_x_token() and (not args.set or X_TOKEN_RE.match(after)):
+            replace_private(pending, mark)
         if args.set:
             save_x_token(token)
         else:
             X_TOKEN_PATH.unlink(missing_ok=True)
+        seen = read_stop_mark(pending)
     done = "saved" if args.set else "removed"
-    if saved_x_token() != before and not end_rsshub():
-        sys.exit(f"{done}, but the running X session could not be stopped: it ends by itself within "
-                 f"{RSSHUB_MAX_SECONDS // 60} minutes")
+    if seen:
+        if not end_rsshub():
+            sys.exit(f"{done}, but the running X session could not be stopped: it ends by itself within "
+                     f"{RSSHUB_MAX_SECONDS // 60} minutes")
+        with locked():
+            # a newer change wrote its own mark meanwhile: that run stops its session
+            if read_stop_mark(pending) == seen:
+                pending.unlink()
     print(done)
+
+
+def read_stop_mark(path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
 
 
 @contextlib.contextmanager
