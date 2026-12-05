@@ -6122,6 +6122,21 @@ class FetchLockTest(unittest.TestCase):
         omabox.write_rsshub_marker(record)
         self.assertTrue(omabox.end_rsshub(engine, seconds=0))
 
+    def test_a_token_changed_just_before_the_marker_is_written_starts_nothing(self):
+        token_path, engine = self.root / "x-token", FakeEngine()
+        omabox.save_x_token("a1" * 20, token_path)
+        real_write = omabox.write_rsshub_marker
+
+        def write(record):
+            omabox.save_x_token("b2" * 20, token_path)
+            real_write(record)
+
+        with mock.patch.object(omabox, "write_rsshub_marker", write), self.assertRaises(omabox.XTokenChanged), \
+                omabox.rsshub_session(run=engine, token_path=token_path, engine="podman"):
+            self.fail("the session ran on an old token")
+        self.assertEqual(sum(argv[1] == "run" for argv in engine.calls), 0)
+        self.assertFalse(omabox.rsshub_marker().exists())
+
     def test_a_token_changed_while_the_sources_are_reread_sends_nothing(self):
         token_path = self.root / "x-token"
         omabox.save_x_token("a1" * 20, token_path)
