@@ -6122,6 +6122,18 @@ class FetchLockTest(unittest.TestCase):
                 omabox.main(["x-token", "--remove"])
         self.assertEqual((len(ended), out.getvalue()), (3, "removed\nremoved\n"))
 
+    def test_a_pending_stop_that_is_a_fifo_or_link_is_not_read_and_still_stops(self):
+        pending, ended = omabox.STATE_PATH.parent / "omabox-rsshub.stop", []
+        pending.parent.mkdir(parents=True, exist_ok=True)
+        for make in (os.mkfifo, lambda p: os.symlink("/dev/zero", p)):
+            make(pending)
+            with mock.patch.object(omabox, "X_TOKEN_PATH", self.root / "x-token"), \
+                    mock.patch.object(omabox, "end_rsshub", lambda: ended.append(1) or True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                omabox.main(["x-token", "--remove"])
+            self.assertFalse(os.path.lexists(pending))
+        self.assertEqual(ended, [1, 1])
+
     def test_a_container_still_starting_is_waited_for_before_the_token_change_is_done(self):
         engine, record = FakeEngine(), {"engine": "podman", "label": "c4" * 16}
         omabox.write_rsshub_marker(record)

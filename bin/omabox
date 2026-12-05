@@ -4548,10 +4548,9 @@ def cmd_x_token(args):
 
 
 def read_stop_mark(path):
-    try:
-        return path.read_bytes()
-    except FileNotFoundError:
-        return None
+    """None without a pending stop; anything there that is not a mark still counts as one, and is replaced."""
+    mark = read_note(path, 16)
+    return b"?" if mark is None and os.path.lexists(path) else mark
 
 
 @contextlib.contextmanager
